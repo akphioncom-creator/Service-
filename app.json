@@ -27,7 +27,6 @@
       "bundleIdentifier": "com.smartservice.app"
     },
     "plugins": [
-      "expo-status-bar",
       "expo-dev-client",
       [
         "expo-build-properties",
@@ -38,7 +37,19 @@
         }
       ],
       "expo-font",
-      "expo-quick-actions"
+      "expo-quick-actions",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "ছবি তোলা এবং QR কোড স্ক্যান করার জন্য ক্যামেরার অনুমতি প্রয়োজন।"
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "গ্যালারি থেকে ছবি বাছাই করার জন্য অনুমতি প্রয়োজন।"
+        }
+      ]
     ],
     "extra": {
       "eas": {
@@ -47,3 +58,4 @@
     }
   }
 }
+
