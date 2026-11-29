@@ -1,10 +1,26 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { StyleSheet, Text, View, TouchableOpacity, Alert, ScrollView, Image, NativeModules, ActivityIndicator, Platform, PermissionsAndroid, ToastAndroid, BackHandler } from 'react-native';
+import {
+  StyleSheet,
+  Text,
+  View,
+  TouchableOpacity,
+  Alert,
+  ScrollView,
+  Image,
+  NativeModules,
+  ActivityIndicator,
+  Platform,
+  PermissionsAndroid,
+  ToastAndroid,
+  BackHandler,
+} from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import QRCode from 'react-native-qrcode-svg';
 import { captureRef } from 'react-native-view-shot';
 
 const STORAGE_KEY = 'smart_cards_data';
+// শুধুমাত্র এই অ্যাপ্লিকেশন দিয়ে তৈরি কার্ডগুলো স্থায়ীভাবে সংরক্ষণের নিজস্ব স্টোরেজ কী
+const CREATED_CARDS_STORAGE_KEY = 'smart_app_created_cards';
 // card.js তৈরি হওয়া কার্ডের ছবি ক্যাশ মেমোরিতে রেখে তার ঠিকানা এই কী-তে জমা করে: { ইউনিক কোড: { uri, ratio, at } }
 const CARD_CACHE_KEY = 'card_image_cache';
 const { GalleryModule, SaveNotification } = NativeModules;
@@ -27,13 +43,19 @@ const notifyApi = {
     }
   },
   update: (id, text, percent) => {
-    try { SaveNotification && SaveNotification.update(id, text, percent); } catch (e) {}
+    try {
+      SaveNotification && SaveNotification.update(id, text, percent);
+    } catch (e) {}
   },
   complete: (id, title, text, uri) => {
-    try { SaveNotification && SaveNotification.complete(id, title, text, uri || null); } catch (e) {}
+    try {
+      SaveNotification && SaveNotification.complete(id, title, text, uri || null);
+    } catch (e) {}
   },
   fail: (id, title, text) => {
-    try { SaveNotification && SaveNotification.fail(id, title, text); } catch (e) {}
+    try {
+      SaveNotification && SaveNotification.fail(id, title, text);
+    } catch (e) {}
   },
 };
 
@@ -67,6 +89,20 @@ const formatCreatedDate = (value) => {
   return toBengaliDigits(`${dd}/${mm}/${d.getFullYear()}`);
 };
 
+// যাচাই করা যে কার্ডটি এই অ্যাপ্লিকেশন দিয়েই তৈরি হয়েছে (সার্ভার বা ব্যাকআপ ফাইল থেকে আসা রেকর্ড নয়)
+const isAppCreatedCard = (item, cacheObj) => {
+  if (!item || typeof item !== 'object') return false;
+  if (item.importedFromServer || item.fromServer) return false;
+
+  const code = item.uniqueCode ? String(item.uniqueCode).trim() : '';
+  const hasCachedImage = Boolean(
+    code && cacheObj && cacheObj[code] && typeof cacheObj[code].uri === 'string' && cacheObj[code].uri.trim()
+  );
+  const hasLocalPhoto = typeof item.image === 'string' && item.image.trim().length > 0;
+
+  return hasCachedImage || hasLocalPhoto;
+};
+
 export default function CreatingCardScreen({ onBack }) {
   const [cardsList, setCardsList] = useState([]);
   const cardRefs = useRef({});
@@ -98,7 +134,7 @@ export default function CreatingCardScreen({ onBack }) {
   const captureActiveRef = useRef(false);
   const pendingBackRef = useRef(false);
 
-  // AsyncStorage থেকে সকল কার্ডের ডেটা লোড করা
+  // শুধুমাত্র অ্যাপ্লিকেশন দিয়ে তৈরি কার্ডগুলো লোকাল স্টোরেজ ও ক্যাশ মেমোরি থেকে লোড করা (সার্ভার থেকে নয়)
   useEffect(() => {
     isMountedRef.current = true;
     loadSavedCards();
@@ -110,24 +146,73 @@ export default function CreatingCardScreen({ onBack }) {
   const loadSavedCards = async () => {
     try {
       // লোডিং হঠাৎ ঝলকে না যায়, তাই অন্তত ০.৪ সেকেন্ড লোডিং দেখানো হয়
-      const [data, cacheRaw] = await Promise.all([
+      const [createdRaw, sharedRaw, cacheRaw] = await Promise.all([
+        AsyncStorage.getItem(CREATED_CARDS_STORAGE_KEY),
         AsyncStorage.getItem(STORAGE_KEY),
         AsyncStorage.getItem(CARD_CACHE_KEY),
         sleep(400),
       ]);
-      if (data) {
-        setCardsList(JSON.parse(data));
-      }
+
+      let parsedCache = {};
       if (cacheRaw) {
         try {
           const parsed = JSON.parse(cacheRaw);
-          if (parsed && typeof parsed === 'object') setCacheMap(parsed);
+          if (parsed && typeof parsed === 'object') {
+            parsedCache = parsed;
+            if (isMountedRef.current) setCacheMap(parsed);
+          }
         } catch (e) {
           // ক্যাশ তালিকা নষ্ট হলে উপেক্ষা, তখন সাধারণ কার্ড দেখাবে
         }
       }
+
+      const createdArr = createdRaw ? JSON.parse(createdRaw) : [];
+      const sharedArr = sharedRaw ? JSON.parse(sharedRaw) : [];
+
+      // শুধুমাত্র এই অ্যাপ দিয়ে তৈরি কার্ডগুলো একত্রিত ও ডুপ্লিকেটমুক্ত করা
+      const mergedMap = new Map();
+      const registerIfLocalCreated = (card) => {
+        if (!isAppCreatedCard(card, parsedCache)) return;
+        const key = String(card.uniqueCode || card.id || '');
+        if (!key) return;
+        const existing = mergedMap.get(key);
+        if (!existing) {
+          mergedMap.set(key, {
+            ...card,
+            id: card.id ? String(card.id) : key,
+            createdLocally: true,
+          });
+        } else {
+          mergedMap.set(key, {
+            ...existing,
+            ...card,
+            image: card.image || existing.image || null,
+            createdLocally: true,
+          });
+        }
+      };
+
+      if (Array.isArray(createdArr)) {
+        createdArr.forEach(registerIfLocalCreated);
+      }
+      if (Array.isArray(sharedArr)) {
+        sharedArr.forEach(registerIfLocalCreated);
+      }
+
+      const localOnlyCards = Array.from(mergedMap.values()).sort((a, b) => {
+        const ta = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+        const tb = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+        return tb - ta;
+      });
+
+      // অ্যাপ দিয়ে তৈরি কার্ডগুলো স্থায়ীভাবে নিজস্ব লোকাল স্টোরেজে সংরক্ষিত রাখা
+      await AsyncStorage.setItem(CREATED_CARDS_STORAGE_KEY, JSON.stringify(localOnlyCards));
+
+      if (isMountedRef.current) {
+        setCardsList(localOnlyCards);
+      }
     } catch (error) {
-      console.error('Error loading cards:', error);
+      console.error('Error loading local created cards:', error);
       Alert.alert('ত্রুটি', 'সংরক্ষিত কার্ডের ডেটা লোড করতে সমস্যা হয়েছে।');
     } finally {
       if (isMountedRef.current) setLoading(false);
@@ -142,6 +227,30 @@ export default function CreatingCardScreen({ onBack }) {
     return entry && entry.uri ? entry : null;
   };
 
+  // নতুন ক্যাপচার হওয়া কার্ডের ছবি ক্যাশ মেমোরিতে সংরক্ষণ করা
+  const saveCardImageToCache = async (item, uri) => {
+    const code = item && item.uniqueCode ? String(item.uniqueCode).trim() : '';
+    if (!code || !uri) return;
+    try {
+      const next = {
+        ...cacheMapRef.current,
+        [code]: { uri, ratio: CARD_ASPECT, at: Date.now() },
+      };
+      await AsyncStorage.setItem(CARD_CACHE_KEY, JSON.stringify(next));
+      if (isMountedRef.current) {
+        setCacheMap(next);
+        setBrokenCache((prev) => {
+          if (!prev[code]) return prev;
+          const copy = { ...prev };
+          delete copy[code];
+          return copy;
+        });
+      }
+    } catch (e) {
+      console.warn('Cache save error:', e);
+    }
+  };
+
   // ক্যাশের ছবি খোলা না গেলে (ফাইল মুছে গেছে) চিহ্ন রাখা, যাতে সাধারণ কার্ড দেখানো হয়
   const markCacheBroken = (item) => {
     const code = item && item.uniqueCode ? String(item.uniqueCode) : '';
@@ -151,10 +260,10 @@ export default function CreatingCardScreen({ onBack }) {
   // ক্যাশ তালিকা থেকে কার্ড বাদ দিয়ে সংরক্ষণ (কার্ড মুছলে)
   const removeFromCache = async (codes) => {
     try {
-      const next = { ...cacheMap };
+      const next = { ...cacheMapRef.current };
       codes.forEach((c) => delete next[String(c)]);
       await AsyncStorage.setItem(CARD_CACHE_KEY, JSON.stringify(next));
-      setCacheMap(next);
+      if (isMountedRef.current) setCacheMap(next);
     } catch (error) {
       console.warn('Cache remove error:', error);
     }
@@ -191,7 +300,7 @@ export default function CreatingCardScreen({ onBack }) {
     });
   };
 
-  // একটি কার্ড সেভ: ক্যাশে ছবি থাকলে সেটাই (4K মানের), না থাকলে স্ক্রিনের কার্ড ক্যাপচার করে সেভ হয়
+  // একটি কার্ড সেভ: ক্যাশে ছবি থাকলে সেটাই (4K মানের), না থাকলে স্ক্রিনের কার্ড ক্যাপচার করে ক্যাশ ও গ্যালারিতে সেভ হয়
   // onProgress(০-১ এর মধ্যে অংশ, ধাপের লেখা) দিয়ে নোটিফিকেশনের অগ্রগতি জানানো হয়
   const saveOne = async (item, onProgress) => {
     const cached = getCachedFromRefs(item);
@@ -204,6 +313,7 @@ export default function CreatingCardScreen({ onBack }) {
       captureActiveRef.current = true;
       try {
         uri = await captureItem(item);
+        await saveCardImageToCache(item, uri);
       } finally {
         captureActiveRef.current = false;
       }
@@ -215,12 +325,13 @@ export default function CreatingCardScreen({ onBack }) {
       return await GalleryModule.saveImageToGallery(uri);
     } catch (saveError) {
       if (!cached) throw saveError;
-      // ক্যাশের ফাইল মুছে গেছে: সাধারণ কার্ডে ফিরে নিজে থেকেই আবার চেষ্টা
+      // ক্যাশের ফাইল মুছে গেছে: সাধারণ কার্ডে ফিরে নিজে থেকেই আবার চেষ্টা ও পুনরায় ক্যাশ করা
       markCacheBroken(item);
       await sleep(600);
       captureActiveRef.current = true;
       try {
         const retryUri = await captureItem(item);
+        await saveCardImageToCache(item, retryUri);
         return await GalleryModule.saveImageToGallery(retryUri);
       } finally {
         captureActiveRef.current = false;
@@ -275,9 +386,10 @@ export default function CreatingCardScreen({ onBack }) {
       }
     } else if (batch.ok === 0) {
       title = 'সেভ ব্যর্থ হয়েছে';
-      text = total === 1
-        ? 'কার্ডটি সেভ করা সম্ভব হয়নি।'
-        : `${toBengaliDigits(total)}টি কার্ডের কোনোটিই সেভ করা যায়নি।`;
+      text =
+        total === 1
+          ? 'কার্ডটি সেভ করা সম্ভব হয়নি।'
+          : `${toBengaliDigits(total)}টি কার্ডের কোনোটিই সেভ করা যায়নি।`;
       isError = true;
     } else {
       title = 'সেভ আংশিক সম্পন্ন';
@@ -416,12 +528,27 @@ export default function CreatingCardScreen({ onBack }) {
     ]);
   };
 
-  // নির্দিষ্ট একটি কার্ড মুছে ফেলা
+  // নির্দিষ্ট একটি কার্ড লোকাল স্টোরেজ ও ক্যাশ মেমোরি থেকে মুছে ফেলা
   const deleteCard = async (item) => {
     try {
       removeFromQueue([item.id]);
       const newList = cardsList.filter((card) => card.id !== item.id);
-      await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(newList));
+      await AsyncStorage.setItem(CREATED_CARDS_STORAGE_KEY, JSON.stringify(newList));
+
+      try {
+        const sharedRaw = await AsyncStorage.getItem(STORAGE_KEY);
+        if (sharedRaw) {
+          const sharedList = JSON.parse(sharedRaw);
+          if (Array.isArray(sharedList)) {
+            const filteredShared = sharedList.filter(
+              (c) =>
+                String(c.id) !== String(item.id) &&
+                (!item.uniqueCode || String(c.uniqueCode) !== String(item.uniqueCode))
+            );
+            await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(filteredShared));
+          }
+        }
+      } catch (_) {}
 
       delete cardRefs.current[item.id];
       setCardsList(newList);
@@ -432,15 +559,33 @@ export default function CreatingCardScreen({ onBack }) {
     }
   };
 
-  // সবগুলো কার্ড একসাথে মুছে ফেলা
+  // সবগুলো লোকাল তৈরি কার্ড একসাথে মুছে ফেলা
   const deleteAllCards = async () => {
     try {
+      const removedIds = new Set(cardsList.map((c) => String(c.id)));
+      const removedCodes = new Set(cardsList.map((c) => String(c.uniqueCode || '')).filter(Boolean));
+
       removeFromQueue(cardsList.map((c) => c.id));
-      await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify([]));
+      await AsyncStorage.setItem(CREATED_CARDS_STORAGE_KEY, JSON.stringify([]));
+
+      try {
+        const sharedRaw = await AsyncStorage.getItem(STORAGE_KEY);
+        if (sharedRaw) {
+          const sharedList = JSON.parse(sharedRaw);
+          if (Array.isArray(sharedList)) {
+            const remainingShared = sharedList.filter(
+              (c) =>
+                !removedIds.has(String(c.id)) &&
+                (!c.uniqueCode || !removedCodes.has(String(c.uniqueCode)))
+            );
+            await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(remainingShared));
+          }
+        }
+      } catch (_) {}
 
       cardRefs.current = {};
       setCardsList([]);
-      await removeFromCache(cardsList.map((c) => c.uniqueCode).filter(Boolean));
+      await removeFromCache(Array.from(removedCodes));
     } catch (error) {
       console.error('Delete all error:', error);
       Alert.alert('ত্রুটি', 'সবগুলো কার্ড মুছে ফেলার সময় একটি সমস্যা হয়েছে।');
@@ -497,7 +642,7 @@ export default function CreatingCardScreen({ onBack }) {
         </View>
       ) : cardsList.length === 0 ? (
         <View style={styles.emptyContainer}>
-          <Text style={styles.emptyText}>কোনো কার্ডের ডেটা পাওয়া যায়নি!</Text>
+          <Text style={styles.emptyText}>এই অ্যাপে তৈরি করা কোনো কার্ড পাওয়া যায়নি!</Text>
         </View>
       ) : (
         cardsList.map((item) => (
@@ -516,16 +661,16 @@ export default function CreatingCardScreen({ onBack }) {
               </View>
             ) : (
               /* ক্যাশে ছবি না থাকলে (পুরনো কার্ড বা ক্যাশ পরিষ্কার হয়ে গেলে) সাধারণ কার্ড তথ্য থেকে আঁকা হয় */
-              <View 
-                ref={(el) => (cardRefs.current[item.id] = el)} 
-                collapsable={false} 
+              <View
+                ref={(el) => (cardRefs.current[item.id] = el)}
+                collapsable={false}
                 style={styles.cardContainer}
               >
                 {/* ব্যাকগ্রাউন্ডে অফিশিয়াল লোগো ওয়াটারমার্ক */}
                 <View style={styles.watermarkContainer} pointerEvents="none">
-                  <Image 
-                    source={{ uri: 'https://i.ibb.co.com/84p56b3/bd-logo.png' }} 
-                    style={styles.watermarkImage} 
+                  <Image
+                    source={{ uri: 'https://i.ibb.co.com/84p56b3/bd-logo.png' }}
+                    style={styles.watermarkImage}
                     resizeMode="contain"
                   />
                 </View>
@@ -569,8 +714,8 @@ export default function CreatingCardScreen({ onBack }) {
 
             {/* প্রতিটি কার্ডের জন্য পৃথক সেভ বাটন (add_photo আইকন সহ) ও ডিলিট বাটন (deleteicon) */}
             <View style={styles.actionRow}>
-              <TouchableOpacity 
-                style={[styles.saveBtn, saveState[item.id] && { opacity: 0.6 }]} 
+              <TouchableOpacity
+                style={[styles.saveBtn, saveState[item.id] && { opacity: 0.6 }]}
                 onPress={() => saveSingleCardToGallery(item)}
                 disabled={!!saveState[item.id]}
               >
@@ -609,7 +754,16 @@ const styles = StyleSheet.create({
   emptyText: { fontSize: 16, color: '#666' },
 
   /* সব কার্ড ডিলিট বাটন */
-  deleteAllBtn: { flexDirection: 'row', backgroundColor: '#dc3545', paddingVertical: 10, borderRadius: 6, justifyContent: 'center', alignItems: 'center', marginBottom: 20, elevation: 2 },
+  deleteAllBtn: {
+    flexDirection: 'row',
+    backgroundColor: '#dc3545',
+    paddingVertical: 10,
+    borderRadius: 6,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginBottom: 20,
+    elevation: 2,
+  },
 
   cardWrapper: { marginBottom: 25 },
 
@@ -618,7 +772,19 @@ const styles = StyleSheet.create({
   cachedCardImage: { width: '100%' },
 
   /* প্রফেশনাল আইডি কার্ড প্রিভিউ স্টাইল ও ওয়াটারমার্ক */
-  cardContainer: { width: '100%', aspectRatio: CARD_ASPECT, justifyContent: 'center', backgroundColor: '#ffffff', borderWidth: 1.5, borderColor: '#1A365D', borderRadius: 10, padding: 12, elevation: 4, position: 'relative', overflow: 'hidden' },
+  cardContainer: {
+    width: '100%',
+    aspectRatio: CARD_ASPECT,
+    justifyContent: 'center',
+    backgroundColor: '#ffffff',
+    borderWidth: 1.5,
+    borderColor: '#1A365D',
+    borderRadius: 10,
+    padding: 12,
+    elevation: 4,
+    position: 'relative',
+    overflow: 'hidden',
+  },
   watermarkContainer: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, justifyContent: 'center', alignItems: 'center', zIndex: 0 },
   // মাঝের ছবির স্বচ্ছতা: আগে ০.১ ছিল, এখন এক-তৃতীয়াংশ কমিয়ে ০.০৭ (আরও অস্পষ্ট)
   watermarkImage: { width: 140, height: 140, opacity: 0.07 },
@@ -632,9 +798,26 @@ const styles = StyleSheet.create({
   cardRightSection: { width: '36%', alignItems: 'center', justifyContent: 'center', borderLeftWidth: 1, borderLeftColor: '#eee', paddingLeft: 6 },
 
   actionRow: { flexDirection: 'row', alignItems: 'stretch', marginTop: 8 },
-  saveBtn: { flex: 1, flexDirection: 'row', backgroundColor: '#007bff', paddingVertical: 10, borderRadius: 6, justifyContent: 'center', alignItems: 'center', elevation: 2 },
-  deleteBtn: { width: 48, marginLeft: 8, backgroundColor: '#dc3545', borderRadius: 6, justifyContent: 'center', alignItems: 'center', elevation: 2 },
+  saveBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    backgroundColor: '#007bff',
+    paddingVertical: 10,
+    borderRadius: 6,
+    justifyContent: 'center',
+    alignItems: 'center',
+    elevation: 2,
+  },
+  deleteBtn: {
+    width: 48,
+    marginLeft: 8,
+    backgroundColor: '#dc3545',
+    borderRadius: 6,
+    justifyContent: 'center',
+    alignItems: 'center',
+    elevation: 2,
+  },
   deleteIconStyle: { width: 22, height: 22, tintColor: '#fff' },
   btnIconStyle: { width: 18, height: 18, marginRight: 8, tintColor: '#fff' },
-  saveBtnText: { color: '#fff', fontSize: 14, fontWeight: 'bold' }
+  saveBtnText: { color: '#fff', fontSize: 14, fontWeight: 'bold' },
 });
