@@ -3,12 +3,16 @@
 
 import { Image } from 'react-native';
 import { Asset } from 'expo-asset';
+import * as FileSystem from 'expo-file-system';
 import FaceDetection from '@react-native-ml-kit/face-detection';
 import * as ImageManipulator from 'expo-image-manipulator';
 import { loadTensorflowModel } from 'react-native-fast-tflite';
 
 const VECTOR_DIM = 128;
 const MODEL_INPUT_SIZE = 112;
+const MODEL_FILENAME = 'mobilefacenet.tflite';
+const BACKUP_MODEL_URL =
+  'https://github.com/MCarlomagno/FaceRecognitionAuth/raw/master/assets/mobilefacenet.tflite';
 
 let cachedTfliteModel = null;
 let modelLoadPromise = null;
@@ -43,32 +47,81 @@ export function normalizeVector(raw) {
   return resized.map((v) => Number((v / norm).toFixed(6)));
 }
 
-// MobileFaceNet (.tflite) মডেলটি লোড করে ক্যাশ রাখা
+// মডেল ফাইলটি ফোনের লোকাল স্টোরেজে সংরক্ষণ করে file:// পাথ রিটার্ন করা
+async function resolveLocalModelFileUri() {
+  const modelRequire = require('../assets/models/mobilefacenet.tflite');
+  const asset = Asset.fromModule(modelRequire);
+
+  try {
+    if (!asset.localUri) {
+      await asset.downloadAsync();
+    }
+  } catch (_) {
+    // টানেল থেকে Asset.downloadAsync ব্যর্থ হলে নিচের FileSystem ডাউনলোড কাজ করবে
+  }
+
+  if (asset.localUri && asset.localUri.startsWith('file://')) {
+    return asset.localUri;
+  }
+
+  const candidateUrls = [asset.uri, BACKUP_MODEL_URL].filter(Boolean);
+
+  // আধুনিক Expo FileSystem API (SDK 54+)
+  if (FileSystem.File && FileSystem.Paths) {
+    const targetFile = new FileSystem.File(FileSystem.Paths.document, MODEL_FILENAME);
+    if (targetFile.exists && targetFile.size > 100000) {
+      return targetFile.uri;
+    }
+
+    for (let i = 0; i < candidateUrls.length; i += 1) {
+      try {
+        await FileSystem.File.downloadFileAsync(candidateUrls[i], targetFile, {
+          idempotent: true,
+        });
+        if (targetFile.exists && targetFile.size > 100000) {
+          return targetFile.uri;
+        }
+      } catch (_) {
+        // পরবর্তী সোর্স চেষ্টা করা হবে
+      }
+    }
+  }
+
+  // লিগ্যাসি Expo FileSystem API ফলব্যাক
+  if (FileSystem.documentDirectory && typeof FileSystem.downloadAsync === 'function') {
+    const targetPath = `${FileSystem.documentDirectory}${MODEL_FILENAME}`;
+    const info = await FileSystem.getInfoAsync(targetPath);
+    if (info.exists && (info.size || 0) > 100000) {
+      return targetPath;
+    }
+
+    for (let i = 0; i < candidateUrls.length; i += 1) {
+      try {
+        const dl = await FileSystem.downloadAsync(candidateUrls[i], targetPath);
+        if (dl && dl.status === 200) {
+          const downloadedInfo = await FileSystem.getInfoAsync(targetPath);
+          if (downloadedInfo.exists && (downloadedInfo.size || 0) > 100000) {
+            return targetPath;
+          }
+        }
+      } catch (_) {
+        // পরবর্তী সোর্স চেষ্টা করা হবে
+      }
+    }
+  }
+
+  throw new Error('মডেল ফাইলটি ফোনের লোকাল স্টোরেজে লোড করা যায়নি। ইন্টারনেট সংযোগ পরীক্ষা করুন।');
+}
+
+// MobileFaceNet (.tflite) মডেলটি লোকাল ফাইল পাথ থেকে লোড করে ক্যাশ রাখা
 async function getMobileFaceNetModel() {
   if (cachedTfliteModel) return cachedTfliteModel;
   if (!modelLoadPromise) {
     modelLoadPromise = (async () => {
-      const modelRequire = require('../assets/models/mobilefacenet.tflite');
-
-      // ১. সরাসরি React Native require(..) দিয়ে চেষ্টা
-      try {
-        const model = await loadTensorflowModel(modelRequire);
-        cachedTfliteModel = model;
-        return model;
-      } catch (_) {
-        // ২. প্রয়োজনে Asset থেকে url নিয়ে { url: string } অবজেক্ট দিয়ে চেষ্টা
-        const asset = Asset.fromModule(modelRequire);
-        if (!asset.localUri) {
-          await asset.downloadAsync();
-        }
-        const resolvedUrl = asset.localUri || asset.uri;
-        if (!resolvedUrl) {
-          throw new Error('মডেল ফাইলের URL পাওয়া যায়নি');
-        }
-        const model = await loadTensorflowModel({ url: resolvedUrl });
-        cachedTfliteModel = model;
-        return model;
-      }
+      const localModelUri = await resolveLocalModelFileUri();
+      const model = await loadTensorflowModel({ url: localModelUri });
+      cachedTfliteModel = model;
+      return model;
     })().catch((err) => {
       modelLoadPromise = null;
       throw err;
