@@ -5,8 +5,10 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 // ছবি ক্রপ করে সেভ করার জন্য (card.js-এ আগে থেকেই ব্যবহার হচ্ছে, তাই নতুন কোনো প্যাকেজ লাগছে না)
 import { captureRef } from 'react-native-view-shot';
-// সার্ভারে নিবন্ধনের তথ্য পাঠানোর ফাইল
-import { sendRegistrationToServer, checkNidOnServer } from './serverApi';
+// সার্ভারে নিবন্ধনের তথ্য ও ভেক্টর পাঠানোর ফাইল
+import { sendRegistrationToServer, checkNidOnServer, saveFaceVectorOnServer } from './serverApi';
+// এডিট/ক্রপ করা ছবি থেকে মুখের ভেক্টর বের করার মডিউল
+import { extractFaceVectorFromImage } from './faceVector';
 
 const STORAGE_KEY = 'smart_cards_data';
 
@@ -244,6 +246,11 @@ function DropdownField({ label, value, placeholder, options, onSelect, onOpen })
 
 export default function AddNewScreen({ onNext, onBack }) {
   const [image, setImage] = useState(null);
+  // এডিট/ক্রপ করা ছবি থেকে বের করা মুখের ভেক্টর এবং তার অবস্থা: 'idle' | 'extracting' | 'ready' | 'warning'
+  const [faceVector, setFaceVector] = useState(null);
+  const [vectorStatus, setVectorStatus] = useState('idle');
+  const [vectorMessage, setVectorMessage] = useState('');
+  const vectorJobRef = useRef(0);
 
   // ক্যামেরা সংক্রান্ত স্টেট: ক্যামেরা মডাল খোলা আছে কিনা, কোন ক্যামেরা (সামনে/পিছনে), ছবি তোলা চলছে কিনা
   const [cameraVisible, setCameraVisible] = useState(false);
@@ -293,6 +300,30 @@ export default function AddNewScreen({ onNext, onBack }) {
     dayPart.length === 2 && monthPart.length === 2 && dobYear.length === 4
       ? `${dayPart}/${monthPart}/${dobYear}`
       : '';
+
+  // ছবি এডিট বা ক্রপ হওয়ার সাথে সাথেই মুখের ভেক্টর বের করার ফাংশন
+  const processEditedPhoto = async (editedUri) => {
+    const jobId = ++vectorJobRef.current;
+    setImage(editedUri);
+    setFaceVector(null);
+    setVectorStatus('extracting');
+    setVectorMessage('মুখের ভেক্টর তৈরি হচ্ছে...');
+
+    const res = await extractFaceVectorFromImage(editedUri);
+    if (jobId !== vectorJobRef.current) return null;
+
+    if (res.ok && res.vector) {
+      setFaceVector(res.vector);
+      setVectorStatus('ready');
+      setVectorMessage('মুখের ভেক্টর প্রস্তুত (সার্ভারে সংরক্ষণ হবে) ✓');
+      return res.vector;
+    }
+
+    setFaceVector(null);
+    setVectorStatus('warning');
+    setVectorMessage(res.message || 'ভেক্টর তৈরি করা যায়নি।');
+    return null;
+  };
 
   // এনআইডি লেখার সময় (টাইপ থামার ০.৬ সেকেন্ড পর) সার্ভারে আগে থেকেই আছে কিনা যাচাই হয়
   useEffect(() => {
@@ -349,7 +380,7 @@ export default function AddNewScreen({ onNext, onBack }) {
 
   // নিজের এনআইডি বা (বিবাহিত হলে) স্বামী/স্ত্রীর এনআইডি সার্ভারে থাকলে, অথবা জমা চলতে থাকলে নেক্সট বাটন বন্ধ
   const spouseBlocked = maritalStatus === MARRIED && (spouseStatus === 'exists' || spouseStatus === 'same');
-  const nextBlocked = isSubmitting || nidStatus === 'exists' || spouseBlocked;
+  const nextBlocked = isSubmitting || vectorStatus === 'extracting' || nidStatus === 'exists' || spouseBlocked;
 
   // জন্ম তারিখ সঠিক হলে বয়স নিজে থেকে হিসাব হবে, না হলে null
   const ageInfo = calculateAge(dob);
@@ -498,7 +529,7 @@ export default function AddNewScreen({ onNext, onBack }) {
     };
   }, []);
 
-  // গ্যালারি থেকে ছবি বাছাই করার ফাংশন (আগের মতোই ১:১ ক্রপ সহ)
+  // গ্যালারি থেকে ছবি বাছাই ও এডিট (১:১ ক্রপ) করার ফাংশন — এডিট শেষ হলেই মুখের ভেক্টর বের হবে
   const pickImageFromGallery = async () => {
     try {
       const result = await ImagePicker.launchImageLibraryAsync({
@@ -508,8 +539,8 @@ export default function AddNewScreen({ onNext, onBack }) {
         quality: 0.8,
       });
 
-      if (!result.canceled) {
-        setImage(result.assets[0].uri);
+      if (!result.canceled && result.assets && result.assets[0]) {
+        await processEditedPhoto(result.assets[0].uri);
       }
     } catch (error) {
       console.error('Gallery error:', error);
@@ -570,7 +601,7 @@ export default function AddNewScreen({ onNext, onBack }) {
     }
   };
 
-  // অদৃশ্য ভিউতে ছবি আঁকা হয়ে গেলে মাঝের বর্গ অংশটুকু ক্যাপচার করে ফর্মের ছবি হিসেবে বসানো
+  // অদৃশ্য ভিউতে ছবি আঁকা হয়ে গেলে মাঝের বর্গ অংশটুকু ক্যাপচার করে মুখের ভেক্টর বের করা ও ফর্মে বসানো
   const handleCropImageLoaded = () => {
     if (cropDoneRef.current || !cropJob) return;
     cropDoneRef.current = true;
@@ -578,8 +609,8 @@ export default function AddNewScreen({ onNext, onBack }) {
     setTimeout(async () => {
       try {
         const croppedUri = await captureRef(cropRef, { format: 'jpg', quality: 0.9 });
-        setImage(croppedUri);
         setCameraVisible(false);
+        await processEditedPhoto(croppedUri);
       } catch (error) {
         console.error('Crop error:', error);
         Alert.alert('ত্রুটি', 'ছবি কেটে সংরক্ষণ করতে সমস্যা হয়েছে, আবার চেষ্টা করুন।');
@@ -638,7 +669,7 @@ export default function AddNewScreen({ onNext, onBack }) {
 
   // ডেটা সেভ এবং নেক্সট স্ক্রিনে যাওয়ার ফাংশন
   const handleNext = async () => {
-    if (isSubmitting) return;
+    if (isSubmitting || vectorStatus === 'extracting') return;
 
     // এনআইডি সার্ভারে আগেই থাকলে কোনোভাবেই নতুন নিবন্ধন হবে না
     if (nidStatus === 'exists') {
@@ -694,6 +725,12 @@ export default function AddNewScreen({ onNext, onBack }) {
         }
       }
 
+      // ছবি থাকলে এবং ভেক্টর এখনো বের না হয়ে থাকলে জমা দেওয়ার আগে অবশ্যই বের করে নেবে
+      let finalVector = faceVector;
+      if (image && (!Array.isArray(finalVector) || finalVector.length === 0)) {
+        finalVector = await processEditedPhoto(image);
+      }
+
       const existingData = await AsyncStorage.getItem(STORAGE_KEY);
       let list = existingData ? JSON.parse(existingData) : [];
 
@@ -705,17 +742,19 @@ export default function AddNewScreen({ onNext, onBack }) {
       const newItem = {
         id: Date.now().toString(),
         image,
+        // এডিট/ক্রপ করা ছবি থেকে বের করা মুখের ভেক্টর — সার্ভারে স্থায়ীভাবে সংরক্ষিত হবে
+        faceVector: finalVector || null,
         name: name.trim(),
         fatherName: fatherName.trim(),
         motherName: motherName.trim(),
-        nid: nid.trim(),
-        phone: phone.trim(),
+        nid: toEnglishDigits(nid).trim(),
+        phone: toEnglishDigits(phone).trim(),
         dob: dob.trim(),
         age: ageInfo ? ageInfo.years : null,
         ageText: ageInfo ? ageInfo.text : '',
         gender,
         maritalStatus,
-        spouseNid: maritalStatus === MARRIED ? spouseNid.trim() : '',
+        spouseNid: maritalStatus === MARRIED ? toEnglishDigits(spouseNid).trim() : '',
         occupation,
         socialStatus,
         areaType,
@@ -741,9 +780,18 @@ export default function AddNewScreen({ onNext, onBack }) {
         return;
       }
 
-      // সার্ভারের তৈরি ইউনিক কোড ও কার্ড খোলার তারিখ বসিয়ে নেওয়া (কিউআর কোডে এই কোডই যাবে)
+      // সার্ভারের তৈরি ইউনিক কোড, কার্ড খোলার তারিখ ও ভেক্টর স্ট্যাটাস বসিয়ে নেওয়া
       newItem.uniqueCode = result.card.uniqueCode;
       newItem.createdAt = result.card.createdAt;
+      newItem.hasFace = Boolean(result.card.hasFace);
+
+      // ছবি থাকলে এবং সার্ভারে ভেক্টর সেভ না হয়ে থাকলে আরেকবার আলাদাভাবে সেভের চেষ্টা
+      if (finalVector && !newItem.hasFace && newItem.uniqueCode) {
+        const retryVec = await saveFaceVectorOnServer(newItem.uniqueCode, finalVector);
+        if (retryVec.ok) {
+          newItem.hasFace = true;
+        }
+      }
 
       list.unshift(newItem);
       await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(list));
@@ -774,7 +822,7 @@ export default function AddNewScreen({ onNext, onBack }) {
     >
       <Text style={styles.mainTitle}>Smart Card Register</Text>
 
-      {/* ফটো আপলোড অপশন */}
+      {/* ফটো আপলোড ও এডিট অপশন */}
       <View style={styles.imageContainer}>
         <TouchableOpacity style={styles.imagePickerBtn} onPress={openCamera}>
           {image ? (
@@ -786,6 +834,24 @@ export default function AddNewScreen({ onNext, onBack }) {
             </View>
           )}
         </TouchableOpacity>
+
+        {/* এডিট করা ছবি থেকে মুখের ভেক্টর বের করার অবস্থা */}
+        {vectorStatus !== 'idle' && (
+          <View style={styles.vectorStatusRow}>
+            {vectorStatus === 'extracting' && (
+              <ActivityIndicator size="small" color="#1A365D" style={{ marginRight: 6 }} />
+            )}
+            <Text
+              style={[
+                styles.vectorStatusText,
+                vectorStatus === 'ready' && styles.vectorReady,
+                vectorStatus === 'warning' && styles.vectorWarning,
+              ]}
+            >
+              {vectorMessage}
+            </Text>
+          </View>
+        )}
       </View>
 
       {/* ইনপুট ফিল্ডসমূহ */}
@@ -1202,6 +1268,10 @@ const styles = StyleSheet.create({
   imagePickerBtn: { width: 100, height: 100, borderRadius: 8, backgroundColor: '#e9ecef', borderWidth: 2, borderColor: '#007bff', justifyContent: 'center', alignItems: 'center', overflow: 'hidden' },
   previewImage: { width: '100%', height: '100%' },
   imagePickerText: { fontSize: 12, textAlign: 'center', color: '#007bff', fontWeight: 'bold' },
+  vectorStatusRow: { flexDirection: 'row', alignItems: 'center', marginTop: 8, paddingHorizontal: 12 },
+  vectorStatusText: { fontSize: 12, color: '#1A365D', textAlign: 'center' },
+  vectorReady: { color: '#28a745', fontWeight: 'bold' },
+  vectorWarning: { color: '#856404' },
 
   /* ক্যামেরা স্ক্রিন */
   cameraScreen: { flex: 1, backgroundColor: '#000' },
