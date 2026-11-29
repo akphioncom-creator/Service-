@@ -1,5 +1,5 @@
 // অন-ডিভাইস AI ফেস ডিটেকশন (ML Kit) + MobileFaceNet (TFLite) ভেক্টর ইঞ্জিন
-// ছবি থেকে শুধু মুখ শনাক্ত করে 112x112 সাইজে কেটে ১২৮-মাত্রার বায়োমেট্রিক ভেক্টর তৈরি করে
+// প্রতিটি ধাপের বিস্তারিত সময় ও ডিটেলস সরাসরি Metro/Codespace টার্মিনালে প্রিন্ট করে
 
 import { Image } from 'react-native';
 import { Asset } from 'expo-asset';
@@ -19,6 +19,70 @@ const DIRECT_MODEL_URLS = [
 let cachedTfliteModel = null;
 let modelLoadPromise = null;
 let customModelExtractor = null;
+
+// লিগ্যাসি FileSystem API নিরাপদে লোড করা (Expo SDK 54+ সামঞ্জস্যের জন্য)
+function getLegacyFileSystem() {
+  try {
+    return require('expo-file-system/legacy');
+  } catch (_) {
+    return FileSystem;
+  }
+}
+
+// টার্মিনাল লগার তৈরি (প্রতিটি ধাপের মোট সময় ও নিজস্ব সময় দেখাবে)
+function createStepLogger(jobLabel) {
+  const jobStart = Date.now();
+  let lastMark = jobStart;
+  let activeStepName = 'INIT';
+
+  const formatTime = () => {
+    const now = new Date();
+    const pad = (n, w = 2) => String(n).padStart(w, '0');
+    return `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}.${pad(now.getMilliseconds(), 3)}`;
+  };
+
+  const log = (stepName, detail = '') => {
+    const now = Date.now();
+    const totalMs = now - jobStart;
+    const deltaMs = now - lastMark;
+    lastMark = now;
+    activeStepName = stepName;
+    console.log(
+      `[FaceVector][${formatTime()}][+${totalMs}ms | Δ ${deltaMs}ms] [${jobLabel}] ${stepName}${detail ? ' -> ' + detail : ''}`
+    );
+  };
+
+  const warn = (stepName, detail = '') => {
+    const now = Date.now();
+    const totalMs = now - jobStart;
+    console.warn(
+      `[FaceVector][${formatTime()}][+${totalMs}ms] [${jobLabel}] ⚠️ ${stepName}${detail ? ' -> ' + detail : ''}`
+    );
+  };
+
+  const error = (stepName, err) => {
+    const now = Date.now();
+    const totalMs = now - jobStart;
+    const msg = err && err.message ? err.message : String(err);
+    console.error(
+      `[FaceVector][${formatTime()}][+${totalMs}ms] [${jobLabel}] ❌ ${stepName} -> ${msg}`
+    );
+  };
+
+  // প্রতি ২ সেকেন্ড পরপর টার্মিনালে জানাবে কোন ধাপটি বর্তমানে চলছে
+  const heartbeatTimer = setInterval(() => {
+    const elapsedSec = ((Date.now() - jobStart) / 1000).toFixed(1);
+    console.log(
+      `[FaceVector][HEARTBEAT] ⏳ চলমান ধাপ: "${activeStepName}" | মোট অতিবাহিত সময়: ${elapsedSec}s`
+    );
+  }, 2000);
+
+  const stop = () => {
+    clearInterval(heartbeatTimer);
+  };
+
+  return { log, warn, error, stop, getTotalMs: () => Date.now() - jobStart };
+}
 
 /**
  * চাইলে বাইরে থেকে কাস্টম ভেক্টর রানার রেজিস্টার করা যাবে
@@ -62,7 +126,7 @@ export function normalizeVector(raw) {
   return resized.map((v) => Number((v / norm).toFixed(6)));
 }
 
-// Base64 স্ট্রিংকে Uint8Array বাইনারি বাইটে রূপান্তর (ফলব্যাকের জন্য)
+// Base64 স্ট্রিংকে Uint8Array বাইনারি বাইটে রূপান্তর
 function decodeBase64ToUint8Array(base64Input) {
   const clean = String(base64Input || '').replace(/\s+/g, '');
   if (!clean) return null;
@@ -140,7 +204,7 @@ function readLocalFileAsArrayBufferXHR(fileUri) {
         if (xhr.response && xhr.response.byteLength > 100000) {
           resolve(xhr.response);
         } else {
-          reject(new Error('XHR বাফার খালি এসেছে'));
+          reject(new Error(`XHR বাফার অসম্পূর্ণ (${xhr.response ? xhr.response.byteLength : 0} bytes)`));
         }
       };
       xhr.onerror = () => reject(new Error('XHR লোকাল ফাইল পড়তে ব্যর্থ'));
@@ -151,18 +215,27 @@ function readLocalFileAsArrayBufferXHR(fileUri) {
   });
 }
 
-// মডেল ফাইলটি ফোনের লোকাল স্টোরেজে আছে কিনা দেখা বা দ্রুত ডাউনলোড করে সংরক্ষণ করা
-async function resolveLocalModelFileUri() {
-  // ১. ফোনের documentDirectory-তে আগে থেকেই সেভ থাকলে ০ মিলিসেকেন্ডে রিটার্ন
-  if (FileSystem.documentDirectory) {
-    const cachedPath = `${FileSystem.documentDirectory}${MODEL_FILENAME}`;
+// মডেল ফাইলটি ফোনের লোকাল স্টোরেজে আছে কিনা দেখা বা ডাউনলোড প্রোগ্রেসসহ সংরক্ষণ করা
+async function resolveLocalModelFileUri(logger, report) {
+  const legacyFS = getLegacyFileSystem();
+  const docDir = FileSystem.documentDirectory || legacyFS.documentDirectory || null;
+
+  logger.log(
+    'MODEL_ENV_CHECK',
+    `FileSystem.File=${Boolean(FileSystem.File)}, Paths=${Boolean(FileSystem.Paths)}, docDir=${docDir || 'NULL'}`
+  );
+
+  // ১. লিগ্যাসি / স্ট্যান্ডার্ড documentDirectory-তে আগে থেকেই সেভ থাকলে ০ মিলিসেকেন্ডে রিটার্ন
+  if (docDir && typeof legacyFS.getInfoAsync === 'function') {
+    const cachedPath = `${docDir}${MODEL_FILENAME}`;
     try {
-      const info = await FileSystem.getInfoAsync(cachedPath);
+      const info = await legacyFS.getInfoAsync(cachedPath);
+      logger.log('MODEL_CACHE_CHECK_LEGACY', `path=${cachedPath}, exists=${info.exists}, size=${info.size || 0}`);
       if (info.exists && (info.size || 0) > 1000000) {
         return cachedPath;
       }
-    } catch (_) {
-      // পরবর্তী ধাপ দেখা হবে
+    } catch (e) {
+      logger.warn('MODEL_CACHE_CHECK_LEGACY_ERR', e.message);
     }
   }
 
@@ -170,80 +243,130 @@ async function resolveLocalModelFileUri() {
   if (FileSystem.File && FileSystem.Paths) {
     try {
       const existingFile = new FileSystem.File(FileSystem.Paths.document, MODEL_FILENAME);
+      logger.log(
+        'MODEL_CACHE_CHECK_MODERN',
+        `uri=${existingFile.uri}, exists=${existingFile.exists}, size=${existingFile.size || 0}`
+      );
       if (existingFile.exists && existingFile.size > 1000000) {
         return existingFile.uri;
       }
-    } catch (_) {
-      // পরবর্তী ধাপ দেখা হবে
+    } catch (e) {
+      logger.warn('MODEL_CACHE_CHECK_MODERN_ERR', e.message);
     }
   }
 
-  // ৩. APK-এর ভেতরে বান্ডেল করা localUri থাকলে (টানেল ডাউনলোড ছাড়াই) তাৎক্ষণিক ব্যবহার
+  // ৩. APK-এর ভেতরে বান্ডেল করা localUri থাকলে তাৎক্ষণিক ব্যবহার
+  let metroAssetUri = null;
   try {
     const modelRequire = require('../assets/models/mobilefacenet.tflite');
     const asset = Asset.fromModule(modelRequire);
+    metroAssetUri = asset.uri || null;
+    logger.log(
+      'MODEL_ASSET_INSPECT',
+      `localUri=${asset.localUri || 'NULL'}, assetUri=${metroAssetUri || 'NULL'}`
+    );
     if (asset.localUri && asset.localUri.startsWith('file://')) {
       return asset.localUri;
     }
-  } catch (_) {
-    // সরাসরি CDN থেকে ডাউনলোড করা হবে
+  } catch (e) {
+    logger.warn('MODEL_ASSET_INSPECT_ERR', e.message);
   }
 
-  // ৪. ধীরগতির Expo Tunnel এড়িয়ে সরাসরি ফাস্ট CDN থেকে একবার ডাউনলোড করে স্থায়ীভাবে সেভ করা
-  if (FileSystem.documentDirectory && typeof FileSystem.downloadAsync === 'function') {
-    const targetPath = `${FileSystem.documentDirectory}${MODEL_FILENAME}`;
-    for (let i = 0; i < DIRECT_MODEL_URLS.length; i += 1) {
+  // ৪. ফোনে মডেল ফাইল না থাকলে ডাউনলোড করা (লাইভ প্রোগ্রেস ও গতিসহ)
+  const urlsToTry = [...DIRECT_MODEL_URLS, metroAssetUri].filter(Boolean);
+  logger.log('MODEL_DOWNLOAD_NEEDED', `ফোনে মডেল সেভ নেই, ডাউনলোড শুরু হবে (${urlsToTry.length}টি সোর্স)`);
+
+  if (docDir && typeof legacyFS.createDownloadResumable === 'function') {
+    const targetPath = `${docDir}${MODEL_FILENAME}`;
+    for (let i = 0; i < urlsToTry.length; i += 1) {
+      const url = urlsToTry[i];
+      let lastLogTime = 0;
+      const dlStart = Date.now();
+      logger.log(`MODEL_DOWNLOAD_TRY_${i + 1}`, `URL: ${url}`);
+
       try {
-        const dl = await withTimeout(
-          FileSystem.downloadAsync(DIRECT_MODEL_URLS[i], targetPath),
-          20000,
-          'AI মডেল ডাউনলোডে বেশি সময় লাগছে (ইন্টারনেট সংযোগ ধীর)।'
+        const downloadResumable = legacyFS.createDownloadResumable(
+          url,
+          targetPath,
+          {},
+          (progress) => {
+            const now = Date.now();
+            if (now - lastLogTime >= 1500) {
+              lastLogTime = now;
+              const writtenKB = (progress.totalBytesWritten / 1024).toFixed(1);
+              const totalKB = progress.totalBytesExpectedToWrite > 0
+                ? (progress.totalBytesExpectedToWrite / 1024).toFixed(1)
+                : '5110.0';
+              const pct = progress.totalBytesExpectedToWrite > 0
+                ? ((progress.totalBytesWritten / progress.totalBytesExpectedToWrite) * 100).toFixed(1)
+                : '?';
+              const elapsedSec = Math.max(0.1, (now - dlStart) / 1000);
+              const speedKBs = (progress.totalBytesWritten / 1024 / elapsedSec).toFixed(2);
+              const msg = `AI মডেল নামছে: ${writtenKB}/${totalKB} KB (${pct}%) | গতি: ${speedKBs} KB/s`;
+              logger.log('MODEL_DOWNLOAD_PROGRESS', msg);
+              report(msg);
+            }
+          }
         );
-        if (dl && dl.status === 200) {
-          const downloadedInfo = await FileSystem.getInfoAsync(targetPath);
-          if (downloadedInfo.exists && (downloadedInfo.size || 0) > 1000000) {
+
+        const dlResult = await withTimeout(
+          downloadResumable.downloadAsync(),
+          25000,
+          `সোর্স ${i + 1} থেকে ডাউনলোড ২৫ সেকেন্ডে শেষ হয়নি (নেটওয়ার্ক ধীর)।`
+        );
+
+        if (dlResult && dlResult.uri) {
+          const check = await legacyFS.getInfoAsync(targetPath);
+          logger.log('MODEL_DOWNLOAD_VERIFY', `status=${dlResult.status}, savedSize=${check.size || 0}`);
+          if (check.exists && (check.size || 0) > 1000000) {
             return targetPath;
           }
         }
-      } catch (_) {
-        // পরবর্তী মিরর URL চেষ্টা করা হবে
+      } catch (dlErr) {
+        logger.warn(`MODEL_DOWNLOAD_FAIL_${i + 1}`, dlErr.message);
       }
     }
   }
 
+  // ৫. আধুনিক FileSystem.File.downloadFileAsync ফলব্যাক
   if (FileSystem.File && FileSystem.Paths) {
     const targetFile = new FileSystem.File(FileSystem.Paths.document, MODEL_FILENAME);
-    for (let i = 0; i < DIRECT_MODEL_URLS.length; i += 1) {
+    for (let i = 0; i < urlsToTry.length; i += 1) {
+      const url = urlsToTry[i];
+      logger.log(`MODEL_MODERN_DL_TRY_${i + 1}`, `URL: ${url}`);
+      report(`AI মডেল ডাউনলোড হচ্ছে (সোর্স ${i + 1})...`);
       try {
         await withTimeout(
-          FileSystem.File.downloadFileAsync(DIRECT_MODEL_URLS[i], targetFile, {
-            idempotent: true,
-          }),
-          20000,
-          'AI মডেল ডাউনলোডে বেশি সময় লাগছে (ইন্টারনেট সংযোগ ধীর)।'
+          FileSystem.File.downloadFileAsync(url, targetFile, { idempotent: true }),
+          25000,
+          `সোর্স ${i + 1} থেকে ডাউনলোড ২৫ সেকেন্ডে শেষ হয়নি।`
         );
+        logger.log('MODEL_MODERN_DL_VERIFY', `exists=${targetFile.exists}, size=${targetFile.size || 0}`);
         if (targetFile.exists && targetFile.size > 1000000) {
           return targetFile.uri;
         }
-      } catch (_) {
-        // পরবর্তী মিরর URL চেষ্টা করা হবে
+      } catch (dlErr) {
+        logger.warn(`MODEL_MODERN_DL_FAIL_${i + 1}`, dlErr.message);
       }
     }
   }
 
-  throw new Error('ইন্টারনেট গতি অত্যন্ত কম হওয়ায় প্রথমবার AI মডেলটি নামানো যায়নি। ভালো নেটওয়ার্কে একবার চেষ্টা করুন।');
+  throw new Error('ইন্টারনেট গতি অত্যন্ত কম হওয়ায় AI মডেলটি (5 MB) ডাউনলোড সম্পন্ন হয়নি। ভালো নেটওয়ার্কে একবার চেষ্টা করুন।');
 }
 
 // লোকাল .tflite ফাইল থেকে দ্রুত ArrayBuffer তৈরি করা
-async function loadMobileFaceNetArrayBuffer(localModelUri) {
-  // পদ্ধতি ১: নেটিভ XHR arraybuffer (< 10ms, কোনো JS লুপ নেই)
+async function loadMobileFaceNetArrayBuffer(localModelUri, logger) {
+  logger.log('BUFFER_LOAD_START', `localModelUri=${localModelUri}`);
+
+  // পদ্ধতি ১: নেটিভ XHR arraybuffer
   try {
     const buf = await readLocalFileAsArrayBufferXHR(localModelUri);
     if (buf && buf.byteLength > 1000000) {
+      logger.log('BUFFER_LOAD_OK_XHR', `byteLength=${buf.byteLength}`);
       return buf;
     }
-  } catch (_) {
-    // পরবর্তী পদ্ধতি দেখা হবে
+  } catch (e) {
+    logger.warn('BUFFER_LOAD_XHR_FAIL', e.message);
   }
 
   // পদ্ধতি ২: আধুনিক Expo FileSystem File.bytes()
@@ -253,21 +376,25 @@ async function loadMobileFaceNetArrayBuffer(localModelUri) {
       if (file.exists && typeof file.bytes === 'function') {
         const u8 = await file.bytes();
         if (u8 && u8.byteLength > 1000000) {
+          logger.log('BUFFER_LOAD_OK_FILE_BYTES', `byteLength=${u8.byteLength}`);
           return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
         }
       }
-    } catch (_) {
-      // পরবর্তী পদ্ধতি দেখা হবে
+    } catch (e) {
+      logger.warn('BUFFER_LOAD_FILE_BYTES_FAIL', e.message);
     }
   }
 
   // পদ্ধতি ৩: Base64 ফলব্যাক
-  if (typeof FileSystem.readAsStringAsync === 'function') {
-    const base64Str = await FileSystem.readAsStringAsync(localModelUri, {
+  const legacyFS = getLegacyFileSystem();
+  if (typeof legacyFS.readAsStringAsync === 'function') {
+    logger.log('BUFFER_LOAD_TRY_BASE64', 'Base64 পদ্ধতিতে ফাইল পড়া হচ্ছে...');
+    const base64Str = await legacyFS.readAsStringAsync(localModelUri, {
       encoding: 'base64',
     });
     const u8 = decodeBase64ToUint8Array(base64Str);
     if (u8 && u8.byteLength > 1000000) {
+      logger.log('BUFFER_LOAD_OK_BASE64', `byteLength=${u8.byteLength}`);
       return u8.buffer;
     }
   }
@@ -276,13 +403,18 @@ async function loadMobileFaceNetArrayBuffer(localModelUri) {
 }
 
 // MobileFaceNet (.tflite) মডেলটি মেমোরিতে লোড করে ক্যাশ রাখা
-async function getMobileFaceNetModel() {
-  if (cachedTfliteModel) return cachedTfliteModel;
+async function getMobileFaceNetModel(logger, report) {
+  if (cachedTfliteModel) {
+    logger.log('TFLITE_MODEL_MEMORY_HIT', 'মডেল আগে থেকেই RAM-এ লোড করা আছে');
+    return cachedTfliteModel;
+  }
+
   if (!modelLoadPromise) {
     modelLoadPromise = (async () => {
-      const localModelUri = await resolveLocalModelFileUri();
-      const modelBuffer = await loadMobileFaceNetArrayBuffer(localModelUri);
+      const localModelUri = await resolveLocalModelFileUri(logger, report);
+      const modelBuffer = await loadMobileFaceNetArrayBuffer(localModelUri, logger);
 
+      logger.log('TFLITE_CREATE_MODEL_START', `bufferBytes=${modelBuffer.byteLength}`);
       try {
         const { NitroModules } = require('react-native-nitro-modules');
         if (NitroModules && typeof NitroModules.createHybridObject === 'function') {
@@ -290,16 +422,19 @@ async function getMobileFaceNetModel() {
           if (tfliteModule && typeof tfliteModule.createModel === 'function') {
             const model = await tfliteModule.createModel(modelBuffer, []);
             if (model) {
+              logger.log('TFLITE_CREATE_MODEL_OK_NITRO', 'Nitro TfliteModule দিয়ে মডেল তৈরি সম্পন্ন');
               cachedTfliteModel = model;
               return model;
             }
           }
         }
       } catch (nitroErr) {
-        console.warn('Direct Nitro TfliteModule fallback:', nitroErr);
+        logger.warn('TFLITE_NITRO_FALLBACK', nitroErr.message);
       }
 
+      logger.log('TFLITE_CREATE_MODEL_FALLBACK', `loadTensorflowModel({ url: ${localModelUri} })`);
       const model = await loadTensorflowModel({ url: localModelUri });
+      logger.log('TFLITE_CREATE_MODEL_OK_FALLBACK', 'মডেল তৈরি সম্পন্ন');
       cachedTfliteModel = model;
       return model;
     })().catch((err) => {
@@ -717,14 +852,19 @@ function buildMobileFaceNetInputTensor(decoded) {
 
 /**
  * ছবির URI থেকে অন-ডিভাইস AI মডেল (ML Kit Face Detection + MobileFaceNet TFLite) চালিয়ে
- * ১২৮-মাত্রার বায়োমেট্রিক ফেস ভেক্টর বের করে।
+ * ১২৮-মাত্রার বায়োমেট্রিক ফেস ভেক্টর বের করে এবং প্রতিটি ধাপের লগ টার্মিনালে পাঠায়।
  */
 export async function extractFaceVectorFromImage(imageUri, onProgress) {
+  const jobId = Math.floor(1000 + Math.random() * 9000);
+  const logger = createStepLogger(`JOB-${jobId}`);
+
+  logger.log('PIPELINE_START', `imageUri=${imageUri || 'NULL'}`);
+
   if (!imageUri) {
+    logger.stop();
     return { ok: false, reason: 'NO_IMAGE', message: 'কোনো ছবি দেওয়া হয়নি।' };
   }
 
-  const startTime = Date.now();
   const report = (msg) => {
     if (typeof onProgress === 'function') {
       try {
@@ -735,15 +875,19 @@ export async function extractFaceVectorFromImage(imageUri, onProgress) {
 
   try {
     if (customModelExtractor) {
+      logger.log('CUSTOM_EXTRACTOR_START', 'কাস্টম এক্সট্র্যাক্টর চালানো হচ্ছে');
       const rawVector = await customModelExtractor(imageUri);
       const normalized = normalizeVector(rawVector);
       if (normalized) {
-        return { ok: true, vector: normalized, durationMs: Date.now() - startTime };
+        logger.log('CUSTOM_EXTRACTOR_DONE', `মোট সময়: ${logger.getTotalMs()}ms`);
+        logger.stop();
+        return { ok: true, vector: normalized, durationMs: logger.getTotalMs() };
       }
     }
 
-    // ধাপ ১: ML Kit দিয়ে ছবিতে মুখ শনাক্ত করা (দ্রুত 'fast' মোডে ~100ms)
-    report('১/৩: মুখ শনাক্ত করা হচ্ছে...');
+    // ধাপ ১: ML Kit দিয়ে ছবিতে মুখ শনাক্ত করা
+    report('১/৪: মুখ শনাক্ত করা হচ্ছে...');
+    logger.log('STEP_1_MLKIT_DETECT_START', 'FaceDetection.detect কল করা হচ্ছে...');
     const faces = await withTimeout(
       FaceDetection.detect(imageUri, {
         performanceMode: 'fast',
@@ -752,11 +896,13 @@ export async function extractFaceVectorFromImage(imageUri, onProgress) {
         classificationMode: 'none',
         minFaceSize: 0.15,
       }),
-      8000,
-      'মুখ শনাক্তকরণে বেশি সময় লাগছে। আবার চেষ্টা করুন।'
+      12000,
+      'ML Kit মুখ শনাক্তকরণে ১২ সেকেন্ডের বেশি সময় লাগছে।'
     );
+    logger.log('STEP_1_MLKIT_DETECT_DONE', `শনাক্তকৃত মুখের সংখ্যা: ${Array.isArray(faces) ? faces.length : 0}`);
 
     if (!Array.isArray(faces) || faces.length === 0) {
+      logger.stop();
       return {
         ok: false,
         reason: 'NO_FACE',
@@ -765,6 +911,7 @@ export async function extractFaceVectorFromImage(imageUri, onProgress) {
     }
 
     if (faces.length > 1) {
+      logger.stop();
       return {
         ok: false,
         reason: 'MULTIPLE_FACES',
@@ -774,6 +921,7 @@ export async function extractFaceVectorFromImage(imageUri, onProgress) {
 
     const faceFrame = faces[0].frame;
     if (!faceFrame || faceFrame.width <= 0 || faceFrame.height <= 0) {
+      logger.stop();
       return {
         ok: false,
         reason: 'INVALID_FACE_BOX',
@@ -781,9 +929,21 @@ export async function extractFaceVectorFromImage(imageUri, onProgress) {
       };
     }
 
-    // ধাপ ২: মুখের অংশটুকু কেটে 112x112 করা ও পিক্সেল টেনসর তৈরি
-    report('২/৩: মুখের মাপ প্রক্রিয়াকরণ হচ্ছে...');
-    const { width: imgW, height: imgH } = await getImageDimensions(imageUri);
+    logger.log(
+      'STEP_1_FACE_BOX',
+      `left=${Math.round(faceFrame.left)}, top=${Math.round(faceFrame.top)}, w=${Math.round(faceFrame.width)}, h=${Math.round(faceFrame.height)}`
+    );
+
+    // ধাপ ২: ছবির আসল মাপ নিয়ে মুখের অংশটুকু কেটে 112x112 করা
+    report('২/৪: মুখের অংশ কেটে 112x112 করা হচ্ছে...');
+    logger.log('STEP_2_IMAGE_DIMENSIONS_START', 'Image.getSize কল করা হচ্ছে...');
+    const { width: imgW, height: imgH } = await withTimeout(
+      getImageDimensions(imageUri),
+      6000,
+      'ছবির মাপ পড়তে বেশি সময় লাগছে।'
+    );
+    logger.log('STEP_2_IMAGE_DIMENSIONS_DONE', `আসল মাপ: ${imgW}x${imgH}`);
+
     const padX = faceFrame.width * 0.12;
     const padY = faceFrame.height * 0.12;
 
@@ -795,37 +955,60 @@ export async function extractFaceVectorFromImage(imageUri, onProgress) {
     const cropWidth = Math.max(16, right - originX);
     const cropHeight = Math.max(16, bottom - originY);
 
-    const croppedFace = await ImageManipulator.manipulateAsync(
-      imageUri,
-      [
-        { crop: { originX, originY, width: cropWidth, height: cropHeight } },
-        { resize: { width: MODEL_INPUT_SIZE, height: MODEL_INPUT_SIZE } },
-      ],
-      { compress: 0.95, format: ImageManipulator.SaveFormat.JPEG }
+    logger.log('STEP_2_CROP_START', `crop=(${originX},${originY},${cropWidth}x${cropHeight}) -> 112x112`);
+    const croppedFace = await withTimeout(
+      ImageManipulator.manipulateAsync(
+        imageUri,
+        [
+          { crop: { originX, originY, width: cropWidth, height: cropHeight } },
+          { resize: { width: MODEL_INPUT_SIZE, height: MODEL_INPUT_SIZE } },
+        ],
+        { compress: 0.95, format: ImageManipulator.SaveFormat.JPEG }
+      ),
+      8000,
+      'ছবি ক্রপ করতে বেশি সময় লাগছে।'
     );
+    logger.log('STEP_2_CROP_DONE', `croppedUri=${croppedFace.uri}`);
 
+    // ধাপ ৩: 112x112 ক্রপ করা মুখের পিক্সেল থেকে Float32 টেনসর তৈরি
+    report('৩/৪: মুখের পিক্সেল ডেটা তৈরি হচ্ছে...');
+    logger.log('STEP_3_READ_JPEG_START', 'ক্রপ করা ছবির বাইট পড়া হচ্ছে...');
     const bytes = await readSmallImageBytes(croppedFace.uri);
+    logger.log('STEP_3_READ_JPEG_DONE', `JPEG বাইট সাইজ: ${bytes.length} bytes`);
+
+    logger.log('STEP_3_DECODE_JPEG_START', 'Baseline JPEG ডিকোড শুরু...');
     const decoded = decodeBaselineJpeg(bytes);
     if (!decoded) {
+      logger.error('STEP_3_DECODE_JPEG_FAIL', 'decodeBaselineJpeg null রিটার্ন করেছে');
+      logger.stop();
       return {
         ok: false,
         reason: 'DECODE_ERROR',
         message: 'মুখের পিক্সেল ডেটা প্রক্রিয়াকরণ করা যায়নি।',
       };
     }
+    logger.log('STEP_3_DECODE_JPEG_DONE', `ডিকোড সম্পন্ন: ${decoded.width}x${decoded.height}`);
 
     const inputTensor = buildMobileFaceNetInputTensor(decoded);
+    logger.log('STEP_3_TENSOR_READY', `Float32Array টেনসর দৈর্ঘ্য: ${inputTensor.length}`);
 
-    // ধাপ ৩: MobileFaceNet TFLite মডেল চালিয়ে ১২৮-মাত্রার বায়োমেট্রিক ভেক্টর বের করা
-    report('৩/৩: AI বায়োমেট্রিক ভেক্টর তৈরি হচ্ছে...');
-    const model = await getMobileFaceNetModel();
+    // ধাপ ৪: MobileFaceNet TFLite মডেল লোড ও ১২৮-মাত্রার বায়োমেট্রিক ভেক্টর বের করা
+    report('৪/৪: AI মডেল চালিয়ে ভেক্টর বের করা হচ্ছে...');
+    const model = await getMobileFaceNetModel(logger, report);
+
+    logger.log('STEP_4_MODEL_RUN_START', 'model.run([inputTensor]) ইনফারেন্স শুরু...');
     const outputs = await withTimeout(
       model.run([inputTensor]),
-      8000,
-      'AI ভেক্টর তৈরিতে বেশি সময় লাগছে।'
+      10000,
+      'AI ভেক্টর তৈরিতে ১০ সেকেন্ডের বেশি সময় লাগছে।'
+    );
+    logger.log(
+      'STEP_4_MODEL_RUN_DONE',
+      `আউটপুট সংখ্যা: ${outputs ? outputs.length : 0}, ভেক্টর মাত্রা: ${outputs && outputs[0] ? outputs[0].length : 0}`
     );
 
     if (!outputs || !outputs[0] || outputs[0].length === 0) {
+      logger.stop();
       return {
         ok: false,
         reason: 'INFERENCE_EMPTY',
@@ -837,6 +1020,7 @@ export async function extractFaceVectorFromImage(imageUri, onProgress) {
     const normalized = normalizeVector(rawEmbedding);
 
     if (!normalized) {
+      logger.stop();
       return {
         ok: false,
         reason: 'NORMALIZE_FAILED',
@@ -844,13 +1028,21 @@ export async function extractFaceVectorFromImage(imageUri, onProgress) {
       };
     }
 
+    const totalMs = logger.getTotalMs();
+    logger.log(
+      'PIPELINE_SUCCESS',
+      `সম্পূর্ণ সফল! মোট সময়: ${totalMs}ms | নমুনা ভেক্টর: [${normalized.slice(0, 4).join(', ')}...]`
+    );
+    logger.stop();
+
     return {
       ok: true,
       vector: normalized,
-      durationMs: Date.now() - startTime,
+      durationMs: totalMs,
     };
   } catch (error) {
-    console.error('extractFaceVectorFromImage AI error:', error);
+    logger.error('PIPELINE_FAILED', error);
+    logger.stop();
     return {
       ok: false,
       reason: 'AI_ERROR',
