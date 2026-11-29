@@ -28,7 +28,7 @@ import {
 } from './serverApi';
 
 // ব্যক্তির তথ্য ও স্ক্যানের চিহ্ন (লাল/সবুজ) সার্ভার ও লোকাল স্টোরেজে সংরক্ষিত থাকে
-// প্রতিটি কার্ডের সাথে faceVector ব্যাকআপ ফাইলে ও ডাটাবেজে সংরক্ষিত থাকে, কিন্তু লিস্টে দেখানো হয় না
+// প্রতিটি কার্ডের সাথে faceVector ব্যাকআপ ফাইলে, ডাটাবেজে ও লিস্টের কার্ডে দেখানো হয়
 const PAGE_SIZE = 30;
 const EXPORT_FETCH_LIMIT = 100;
 const STORAGE_KEY = 'smart_cards_data';
@@ -48,7 +48,7 @@ function getLegacyFileSystem() {
 // যেকোনো মানকে নিরাপদে স্ট্রিং-এ রূপান্তর (খালি/undefined হলে ক্র্যাশ এড়াতে)
 const safeText = (value) => (value === undefined || value === null ? '' : String(value));
 
-// কার্ড থেকে নিরাপদে faceVector অ্যারে বের করা (লিস্টে না দেখালেও ব্যাকআপ/রিস্টোরের জন্য)
+// কার্ড থেকে নিরাপদে faceVector অ্যারে বের করা
 const extractFaceVector = (raw) => {
   if (!raw || typeof raw !== 'object') return null;
   const candidate =
@@ -188,6 +188,8 @@ export default function PersonListScreen({ onBack }) {
   const [restarting, setRestarting] = useState(false); // রিস্টার্ট চলাকালীন বারবার চাপ ঠেকাতে
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
+  // কোন কার্ডের ১২৮-মাত্রার ভেক্টর তালিকা খোলা আছে তা ট্র্যাক করা
+  const [expandedVectors, setExpandedVectors] = useState({});
 
   const mountedRef = useRef(true);
   const requestIdRef = useRef(0); // দ্রুত সার্চ করলে পুরনো উত্তর যেন নতুনটাকে ঢেকে না দেয়
@@ -198,6 +200,13 @@ export default function PersonListScreen({ onBack }) {
       mountedRef.current = false;
     };
   }, []);
+
+  const toggleVectorDetails = (cardKey) => {
+    setExpandedVectors((prev) => ({
+      ...prev,
+      [cardKey]: !prev[cardKey],
+    }));
+  };
 
   // সার্ভার থেকে একটি পাতা আনা। mode: 'initial' (নতুন করে) | 'more' (আরও) | 'refresh' (টেনে রিফ্রেশ)
   const loadPage = useCallback(async (pageNum, query, mode) => {
@@ -216,10 +225,42 @@ export default function PersonListScreen({ onBack }) {
 
       if (tk) setToken(tk);
 
+      // লোকাল স্টোরেজে সংরক্ষিত ভেক্টরগুলো ম্যাপ করে সার্ভার আইটেমের সাথে যুক্ত করা (যাতে লিস্টে ভেক্টর মান দেখা যায়)
+      const localVecByCode = new Map();
+      const localVecByNid = new Map();
+      try {
+        const rawLocal = await AsyncStorage.getItem(STORAGE_KEY);
+        const parsedLocal = rawLocal ? JSON.parse(rawLocal) : [];
+        if (Array.isArray(parsedLocal)) {
+          parsedLocal.forEach((loc) => {
+            const vec = extractFaceVector(loc);
+            if (vec) {
+              if (loc.uniqueCode) localVecByCode.set(String(loc.uniqueCode), vec);
+              if (loc.nid) localVecByNid.set(String(loc.nid), vec);
+            }
+          });
+        }
+      } catch (_) {}
+
+      if (!mountedRef.current || reqId !== requestIdRef.current) return;
+
+      const enrichedItems = (result.items || []).map((it) => {
+        const vec =
+          extractFaceVector(it) ||
+          (it.uniqueCode && localVecByCode.get(String(it.uniqueCode))) ||
+          (it.nid && localVecByNid.get(String(it.nid))) ||
+          null;
+        return {
+          ...it,
+          faceVector: vec,
+          hasFace: Boolean(vec || it.hasFace || it.has_face),
+        };
+      });
+
       setItems((prev) =>
         mode === 'more'
-          ? [...prev, ...result.items.filter((n) => !prev.some((p) => p.uniqueCode === n.uniqueCode))]
-          : result.items
+          ? [...prev, ...enrichedItems.filter((n) => !prev.some((p) => p.uniqueCode === n.uniqueCode))]
+          : enrichedItems
       );
       setTotal(result.total);
       setPage(result.page);
@@ -688,6 +729,13 @@ export default function PersonListScreen({ onBack }) {
 
   const isFiltering = !!debouncedQuery || !!scanFilter || !!occupationFilter || !!statusFilter;
 
+  // লোড হওয়া কার্ডগুলোর মধ্যে কয়টির ফেস ভেক্টর আছে তা গণনা
+  const vectorReadyCount = useMemo(
+    () =>
+      visibleItems.filter((it) => Boolean(extractFaceVector(it) || it.hasFace || it.has_face)).length,
+    [visibleItems]
+  );
+
   useEffect(() => {
     if (!isFiltering) return;
     if (loading || loadingMore || refreshing || error) return;
@@ -940,7 +988,9 @@ export default function PersonListScreen({ onBack }) {
       </>
       ) : null}
 
-      <Text style={styles.title}>All Person List ({isFiltering ? visibleItems.length : total})</Text>
+      <Text style={styles.title}>
+        All Person List ({isFiltering ? visibleItems.length : total}) • ভেক্টর আছে: {vectorReadyCount}টি
+      </Text>
 
       {error ? (
         <View style={styles.errorBox}>
@@ -965,6 +1015,10 @@ export default function PersonListScreen({ onBack }) {
         renderItem={({ item, index }) => {
           const scan = item.scannedAt ? { scannedAt: item.scannedAt } : null;
           const isScanned = !!scan;
+          const cardKey = safeText(item.uniqueCode || item.id || index);
+          const vec = extractFaceVector(item);
+          const hasVector = Boolean(vec || item.hasFace || item.has_face);
+          const isVectorExpanded = !!expandedVectors[cardKey];
 
           const photoSource =
             item.photoUrl && token
@@ -1012,6 +1066,39 @@ export default function PersonListScreen({ onBack }) {
                   </View>
                 ) : null}
 
+                {/* AI ফেস ভেক্টর অবস্থা ও মান দেখানোর অংশ */}
+                <View style={[styles.vectorBox, hasVector ? styles.vectorBoxReady : styles.vectorBoxMissing]}>
+                  <View style={styles.vectorHeaderRow}>
+                    <Text style={[styles.vectorStatusLabel, hasVector ? styles.vectorLabelReady : styles.vectorLabelMissing]}>
+                      {hasVector
+                        ? vec
+                          ? `AI ফেস ভেক্টর: আছে (${vec.length}-মাত্রা) ✓`
+                          : 'AI ফেস ভেক্টর: সার্ভারে নিবন্ধিত ✓'
+                        : 'AI ফেস ভেক্টর: নিবন্ধিত নেই ✕'}
+                    </Text>
+
+                    {vec ? (
+                      <TouchableOpacity
+                        style={styles.vectorToggleBtn}
+                        onPress={() => toggleVectorDetails(cardKey)}
+                        activeOpacity={0.7}
+                      >
+                        <Text style={styles.vectorToggleText}>
+                          {isVectorExpanded ? 'লুকান ▲' : 'ভেক্টর দেখুন ▼'}
+                        </Text>
+                      </TouchableOpacity>
+                    ) : null}
+                  </View>
+
+                  {vec && isVectorExpanded ? (
+                    <View style={styles.vectorRawBox}>
+                      <Text style={styles.vectorRawText} selectable>
+                        [{vec.map((n) => Number(n).toFixed(4)).join(', ')}]
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+
                 {/* স্ক্যান স্ট্যাটাস */}
                 <Text style={[styles.statusText, isScanned ? styles.statusScanned : styles.statusNotScanned]}>
                   {isScanned
@@ -1038,7 +1125,7 @@ export default function PersonListScreen({ onBack }) {
 
 const styles = StyleSheet.create({
   container: { flex: 1, padding: 20, backgroundColor: '#f8f9fa', paddingTop: 15 },
-  title: { fontSize: 9, fontWeight: 'normal', marginBottom: 6, textAlign: 'center', color: '#9aa0a6' },
+  title: { fontSize: 10, fontWeight: '600', marginBottom: 6, textAlign: 'center', color: '#6c757d' },
   searchRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 8 },
   input: { flex: 1, height: 34, borderWidth: 1, borderColor: '#ced4da', borderRadius: 6, paddingVertical: 0, paddingHorizontal: 10, backgroundColor: '#fff', fontSize: 13 },
   actionIconBtn: { width: 34, height: 34, marginLeft: 6, borderRadius: 6, justifyContent: 'center', alignItems: 'center' },
@@ -1085,6 +1172,17 @@ const styles = StyleSheet.create({
   codeBox: { flexDirection: 'row', alignItems: 'center', marginTop: 4, backgroundColor: '#eef4ff', paddingVertical: 3, paddingHorizontal: 8, borderRadius: 4, alignSelf: 'flex-start' },
   codeLabel: { fontSize: 12, color: '#1A365D', marginRight: 6 },
   codeText: { fontSize: 13, fontWeight: 'bold', color: '#1A365D', letterSpacing: 0.5 },
+  vectorBox: { marginTop: 6, paddingVertical: 5, paddingHorizontal: 8, borderRadius: 5, borderWidth: 1 },
+  vectorBoxReady: { backgroundColor: '#f0f9ff', borderColor: '#bae6fd' },
+  vectorBoxMissing: { backgroundColor: '#fff5f5', borderColor: '#feb2b2' },
+  vectorHeaderRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' },
+  vectorStatusLabel: { fontSize: 11.5, fontWeight: 'bold' },
+  vectorLabelReady: { color: '#0369a1' },
+  vectorLabelMissing: { color: '#c53030' },
+  vectorToggleBtn: { paddingVertical: 2, paddingHorizontal: 6, borderRadius: 4, backgroundColor: '#e0f2fe', marginLeft: 6 },
+  vectorToggleText: { fontSize: 11, fontWeight: 'bold', color: '#0284c7' },
+  vectorRawBox: { marginTop: 5, padding: 6, borderRadius: 4, backgroundColor: '#ffffff', borderWidth: 1, borderColor: '#dbeafe' },
+  vectorRawText: { fontSize: 10.5, color: '#334155', fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace' },
   deleteBtn: { padding: 8, backgroundColor: '#ffffff', borderRadius: 6, marginLeft: 8, justifyContent: 'center', alignItems: 'center' },
   deleteIconStyle: { width: 22, height: 22, tintColor: '#dc3545' },
   centerSpinner: { marginTop: 40 },
