@@ -126,10 +126,15 @@ export default function QRScannerScreen({ onBack }) {
 
       setLastExtractedVector(extracted.vector);
       const tServer = Date.now();
-      console.log('[QRScanner] ভেক্টর প্রস্তুত, এখন সার্ভারে searchFaceOnServer কল হচ্ছে...');
+      console.log(
+        `[QRScanner] ভেক্টর প্রস্তুত (len=${extracted.vector.length}, time=${extracted.durationMs}ms): [${extracted.vector.slice(0, 5).join(', ')}...]`
+      );
       setScannedData('সার্ভারে থাকা ভেক্টরগুলোর সাথে মিলিয়ে দেখা হচ্ছে...');
       const result = await searchFaceOnServer(extracted.vector);
-      console.log(`[QRScanner] searchFaceOnServer সম্পন্ন (+${Date.now() - tServer}ms): ok=${result.ok}, similarity=${result.similarityPercent}`);
+      console.log(
+        `[QRScanner] searchFaceOnServer পূর্ণ রেসপন্স (+${Date.now() - tServer}ms):`,
+        JSON.stringify(result)
+      );
 
       if (!result.ok) {
         setScannedData('ত্রুটি: ' + result.message);
@@ -137,8 +142,17 @@ export default function QRScannerScreen({ onBack }) {
         return;
       }
 
-      const similarity = typeof result.similarityPercent === 'number' ? result.similarityPercent : 0;
-      const totalVectors = typeof result.totalVectors === 'number' ? result.totalVectors : null;
+      const rawSim =
+        result.similarityPercent !== undefined
+          ? result.similarityPercent
+          : result.similarity !== undefined
+          ? result.similarity
+          : 0;
+      const similarity = Number.isFinite(Number(rawSim)) ? Number(rawSim) : 0;
+      const totalVectors =
+        result.totalVectors !== undefined && result.totalVectors !== null
+          ? Number(result.totalVectors)
+          : null;
 
       // ৫৫% বা তার বেশি মিললে নিবন্ধিত ব্যক্তি হিসেবে শনাক্ত হবে
       if (result.match && similarity >= 55 && result.card) {
@@ -151,10 +165,12 @@ export default function QRScannerScreen({ onBack }) {
         });
       } else if (similarity < 50) {
         // ৫০%-এর নিচে মিললে সরাসরি জানাবে যে এটি সার্ভারে নিবন্ধিত নয়
-        const hint =
-          totalVectors === 0
-            ? 'সার্ভারে এখনো কোনো কার্ডে AI ভেক্টর সেভ করা নেই। নিচের ঘরে এনআইডি দিয়ে সেভ করুন।'
-            : `সর্বোচ্চ মিল: ${similarity}% (কমপক্ষে ৫৫% প্রয়োজন)।`;
+        let hint = `সর্বোচ্চ মিল: ${similarity}% (কমপক্ষে ৫৫% প্রয়োজন)।`;
+        if (totalVectors === 0) {
+          hint = 'সার্ভারে এখনো কোনো কার্ডে AI ভেক্টর সেভ করা নেই। নিচের ঘরে এনআইডি দিয়ে সেভ করুন।';
+        } else if (similarity === 0) {
+          hint = `সর্বোচ্চ মিল: 0%${totalVectors !== null ? ` (সার্ভারে ভেক্টর সংখ্যা: ${totalVectors})` : ''}। কার্ডটি আগে তৈরি হয়ে থাকলে নিচের ঘরে এনআইডি দিয়ে নতুন AI ভেক্টর সেভ করুন।`;
+        }
 
         setScanResult({
           mode: 'face',
@@ -195,7 +211,10 @@ export default function QRScannerScreen({ onBack }) {
 
     setIsBindingVector(true);
     try {
+      console.log(`[QRScanner] কার্ডে ভেক্টর সেভ পাঠানো হচ্ছে: nidOrCode=${bindNidInput.trim()}, vecLen=${lastExtractedVector.length}`);
       const saveRes = await saveFaceVectorByNidOrCode(bindNidInput.trim(), lastExtractedVector);
+      console.log('[QRScanner] saveFaceVectorByNidOrCode রেসপন্স:', JSON.stringify(saveRes));
+
       if (!saveRes.ok) {
         Alert.alert('সেভ হয়নি', saveRes.message);
         return;
