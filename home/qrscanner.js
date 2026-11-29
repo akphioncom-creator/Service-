@@ -3,9 +3,9 @@ import { StyleSheet, Text, View, TouchableOpacity, Image, ScrollView, ActivityIn
 import { CameraView, Camera } from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
 import { captureRef } from 'react-native-view-shot';
-// কার্ড সার্ভারে যাচাই হয়: সার্ভারই ঠিক করে কার্ড নিবন্ধিত কিনা এবং আগে স্ক্যান হয়েছে কিনা
+// কার্ড সার্ভারে যাচাই হয়
 import { scanCardOnServer, searchFaceOnServer, saveFaceVectorByNidOrCode } from './serverApi';
-// ছবি থেকে ১২৮-মাত্রার মুখের ভেক্টর বের করার মডিউল
+// অন-ডিভাইস AI ফেস ভেক্টর বের করার মডিউল
 import { extractFaceVectorFromImage } from './faceVector';
 
 const QR_IDLE_MESSAGE = 'স্ক্যান করার জন্য ক্যামেরা নির্দেশ করুন...';
@@ -13,7 +13,6 @@ const FACE_IDLE_MESSAGE = 'ফ্রেমের ভেতরে মুখ র�
 const RETRY_DELAY_MS = 2500;
 const CROP_DP = 480;
 
-// ISO সময়কে পড়ার উপযোগী তারিখ-সময়ে রূপান্তর (দিন/মাস/বছর ঘণ্টা:মিনিট)
 const formatDateTime = (iso) => {
   if (!iso) return '';
   const d = new Date(iso);
@@ -32,18 +31,15 @@ export default function QRScannerScreen({ onBack }) {
   const [selectedImage, setSelectedImage] = useState(null);
   const [isFaceProcessing, setIsFaceProcessing] = useState(false);
 
-  // সর্বশেষ তোলা/বাছাই করা ছবির ভেক্টর (পুরোনো কার্ডে সেভ করার জন্য)
   const [lastExtractedVector, setLastExtractedVector] = useState(null);
   const [bindNidInput, setBindNidInput] = useState('');
   const [isBindingVector, setIsBindingVector] = useState(false);
 
-  // স্ক্যান ফলাফল
   const [scanResult, setScanResult] = useState(null);
 
   const processingRef = useRef(false);
   const cameraRef = useRef(null);
 
-  // ফেস মোডে তোলা ছবি ১:১ ক্রপ করার জন্য অদৃশ্য ভিউ রেফ
   const [cropJob, setCropJob] = useState(null);
   const cropRef = useRef(null);
   const cropDoneRef = useRef(false);
@@ -55,7 +51,6 @@ export default function QRScannerScreen({ onBack }) {
     })();
   }, []);
 
-  // উপরের ট্যাব (QR / Face) পরিবর্তন করলে সব স্টেট পরিষ্কার করে নেওয়া
   const switchMode = (nextMode) => {
     if (nextMode === scanMode) return;
     processingRef.current = false;
@@ -70,7 +65,6 @@ export default function QRScannerScreen({ onBack }) {
     setScannedData(nextMode === 'qr' ? QR_IDLE_MESSAGE : FACE_IDLE_MESSAGE);
   };
 
-  // কিউআর কোড সার্ভারে যাচাই করা
   const processScan = async (rawData) => {
     if (processingRef.current) return;
     processingRef.current = true;
@@ -109,18 +103,18 @@ export default function QRScannerScreen({ onBack }) {
     processScan(data);
   };
 
-  // ১:১ বর্গাকার ছবির URI থেকে ভেক্টর বের করে সার্ভারে থাকা ভেক্টরগুলোর সাথে মিলিয়ে দেখা
+  // ছবি থেকে অন-ডিভাইস AI দিয়ে মুখের ভেক্টর বের করে সার্ভারে থাকা ভেক্টরগুলোর সাথে মিলিয়ে দেখা
   const verifyFaceImageUri = async (faceImageUri) => {
     setIsFaceProcessing(true);
     setSelectedImage(faceImageUri);
     setScanResult(null);
     setLastExtractedVector(null);
-    setScannedData('ছবি থেকে মুখের ভেক্টর তৈরি হচ্ছে...');
+    setScannedData('AI দিয়ে মুখ শনাক্ত ও বায়োমেট্রিক ভেক্টর তৈরি হচ্ছে...');
 
     try {
       const extracted = await extractFaceVectorFromImage(faceImageUri);
       if (!extracted.ok || !extracted.vector) {
-        setScannedData(extracted.message || 'ছবি থেকে ভেক্টর তৈরি করা যায়নি। আবার স্পষ্ট ছবি তুলুন।');
+        setScannedData(extracted.message || 'ছবিতে স্পষ্ট মুখ পাওয়া যায়নি। আবার চেষ্টা করুন।');
         setIsFaceProcessing(false);
         return;
       }
@@ -138,7 +132,7 @@ export default function QRScannerScreen({ onBack }) {
       const similarity = typeof result.similarityPercent === 'number' ? result.similarityPercent : 0;
       const totalVectors = typeof result.totalVectors === 'number' ? result.totalVectors : null;
 
-      // ৫৫% বা তার বেশি মিললে নিবন্ধিত ব্যক্তি হিসেবে গণ্য হবে
+      // ৫৫% বা তার বেশি মিললে নিবন্ধিত ব্যক্তি হিসেবে শনাক্ত হবে
       if (result.match && similarity >= 55 && result.card) {
         setScanResult({
           mode: 'face',
@@ -149,10 +143,10 @@ export default function QRScannerScreen({ onBack }) {
         });
       } else if (similarity < 50) {
         // ৫০%-এর নিচে মিললে সরাসরি জানাবে যে এটি সার্ভারে নিবন্ধিত নয়
-        const noVectorHint =
+        const hint =
           totalVectors === 0
-            ? 'সার্ভারে এখনো কোনো কার্ডে ফেস ভেক্টর সেভ করা নেই (0%)। নিচের ঘরে এনআইডি দিয়ে সেভ করুন।'
-            : `সার্ভারের ভেক্টরের সাথে সর্বোচ্চ মিল: ${similarity}% (কমপক্ষে ৫৫% প্রয়োজন)।`;
+            ? 'সার্ভারে এখনো কোনো কার্ডে AI ভেক্টর সেভ করা নেই। নিচের ঘরে এনআইডি দিয়ে সেভ করুন।'
+            : `সর্বোচ্চ মিল: ${similarity}% (কমপক্ষে ৫৫% প্রয়োজন)।`;
 
         setScanResult({
           mode: 'face',
@@ -160,10 +154,9 @@ export default function QRScannerScreen({ onBack }) {
           person: null,
           code: '',
           similarityPercent: similarity,
-          customMessage: noVectorHint,
+          customMessage: hint,
         });
       } else {
-        // ৫০% থেকে ৫৪.৯% এর মধ্যে হলে (৫৫%-এর নিচে)
         setScanResult({
           mode: 'face',
           status: 'low_confidence',
@@ -181,10 +174,10 @@ export default function QRScannerScreen({ onBack }) {
     }
   };
 
-  // আগে তৈরি করা কার্ডে (এনআইডি বা কার্ড কোড দিয়ে) এই ছবির ভেক্টর সেভ করা
+  // আগে তৈরি করা কার্ডে নতুন AI ভেক্টর আপডেট করা
   const handleBindVectorToExistingCard = async () => {
     if (!lastExtractedVector) {
-      Alert.alert('সতর্কতা', 'আগে একটি ছবি তুলুন বা গ্যালারি থেকে বাছাই করুন।');
+      Alert.alert('সতর্কতা', 'আগে একটি স্পষ্ট মুখের ছবি তুলুন বা গ্যালারি থেকে বাছাই করুন।');
       return;
     }
     if (!bindNidInput.trim()) {
@@ -200,9 +193,8 @@ export default function QRScannerScreen({ onBack }) {
         return;
       }
 
-      Alert.alert('সফল', `${saveRes.card.name}-এর কার্ডে মুখের ভেক্টর স্থায়ীভাবে সেভ হয়েছে! এখন যাচাই করুন।`);
+      Alert.alert('সফল', `${saveRes.card.name}-এর কার্ডে AI মুখের ভেক্টর সেভ হয়েছে!`);
       setBindNidInput('');
-      // সেভ হওয়ার পরপরই পুনরায় যাচাই করে ফলাফল দেখানো
       if (selectedImage) {
         await verifyFaceImageUri(selectedImage);
       }
@@ -273,7 +265,7 @@ export default function QRScannerScreen({ onBack }) {
         mediaTypes: ImagePicker.MediaTypeOptions.Images,
         allowsEditing: true,
         aspect: [1, 1],
-        quality: scanMode === 'face' ? 0.8 : 1.0,
+        quality: scanMode === 'face' ? 0.9 : 1.0,
       });
 
       if (!result.canceled && result.assets && result.assets[0]) {
@@ -342,7 +334,7 @@ export default function QRScannerScreen({ onBack }) {
     if (scanResult.status === 'success') {
       resultTitle = `নিবন্ধিত ব্যক্তি${matchBadge}`;
       resultMessage = scanResult.mode === 'face'
-        ? 'মুখের ভেক্টর যাচাই সফল হয়েছে।'
+        ? 'AI মুখের ভেক্টর যাচাই সফল হয়েছে।'
         : 'প্রথমবার স্ক্যান সফল হয়েছে।';
     } else if (scanResult.status === 'duplicate') {
       resultTitle = `কার্ড আগেই স্ক্যান করা হয়েছে${matchBadge}`;
@@ -406,7 +398,6 @@ export default function QRScannerScreen({ onBack }) {
           />
         )}
 
-        {/* Face মোডে ক্যামেরা খোলা থাকলে সামনে/পিছনে ঘোরানোর বাটন */}
         {scanMode === 'face' && !selectedImage && !scanResult && (
           <TouchableOpacity
             style={styles.flipCameraBtn}
@@ -436,7 +427,7 @@ export default function QRScannerScreen({ onBack }) {
         )}
       </View>
 
-      {/* স্ক্যানের ফলাফল: সবুজ টিক অথবা লাল ক্রস */}
+      {/* স্ক্যানের ফলাফল */}
       {scanResult ? (
         <View style={[styles.resultCard, isSuccess ? styles.resultCardSuccess : styles.resultCardError]}>
           <View style={[styles.statusCircle, isSuccess ? styles.circleSuccess : styles.circleError]}>
@@ -488,10 +479,10 @@ export default function QRScannerScreen({ onBack }) {
         </View>
       )}
 
-      {/* আগে তৈরি করা কার্ডে ভেক্টর না থাকলে এনআইডি/কোড দিয়ে সরাসরি ভেক্টর সেভ করার বক্স */}
+      {/* আগে তৈরি করা কার্ডে AI ভেক্টর সেভ করার বক্স */}
       {showBindCardBox && (
         <View style={styles.bindBox}>
-          <Text style={styles.bindTitle}>আগে তৈরি করা কার্ডে এই মুখের ভেক্টর সেভ করুন:</Text>
+          <Text style={styles.bindTitle}>আগে তৈরি করা কার্ডে এই AI মুখের ভেক্টর সেভ করুন:</Text>
           <View style={styles.bindRow}>
             <TextInput
               style={styles.bindInput}
@@ -531,7 +522,6 @@ export default function QRScannerScreen({ onBack }) {
         </TouchableOpacity>
       )}
 
-      {/* ফলাফল দেখানোর পর পরবর্তী স্ক্যান / পুনরায় যাচাই বাটন */}
       {(scanResult || selectedImage) && (
         <TouchableOpacity style={styles.nextScanBtn} onPress={resetScan}>
           <Text style={styles.btnText}>
@@ -540,7 +530,6 @@ export default function QRScannerScreen({ onBack }) {
         </TouchableOpacity>
       )}
 
-      {/* গ্যালারি থেকে ছবি যুক্ত করার অপশন */}
       <TouchableOpacity
         style={[styles.photoUploadBtn, isFaceProcessing && { opacity: 0.6 }]}
         onPress={pickImageFromGallery}
@@ -553,7 +542,6 @@ export default function QRScannerScreen({ onBack }) {
         <Text style={styles.btnText}>গ্যালারি থেকে ছবি যুক্ত করুন</Text>
       </TouchableOpacity>
 
-      {/* অদৃশ্য ১:১ ক্রপ ভিউ */}
       {cropJob ? (
         <View style={styles.cropOffscreen} pointerEvents="none">
           <View
@@ -594,7 +582,6 @@ const styles = StyleSheet.create({
   headerRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', width: '100%', marginBottom: 10 },
   title: { fontSize: 20, fontWeight: 'bold', color: '#1A365D' },
 
-  /* উপরের দুটি ট্যাব: QR এবং Face */
   modeTabContainer: {
     flexDirection: 'row',
     width: '100%',
@@ -647,7 +634,6 @@ const styles = StyleSheet.create({
   statusRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', marginBottom: 14, paddingHorizontal: 10 },
   resultText: { fontSize: 14, fontWeight: 'bold', color: '#28a745', textAlign: 'center' },
 
-  /* স্ক্যান ফলাফল কার্ড (টিক / ক্রস) */
   resultCard: { width: '100%', flexDirection: 'row', alignItems: 'center', backgroundColor: '#fff', borderRadius: 10, borderWidth: 2, paddingVertical: 10, paddingHorizontal: 12, marginBottom: 10 },
   resultCardSuccess: { borderColor: '#28a745' },
   resultCardError: { borderColor: '#dc3545' },
@@ -665,7 +651,6 @@ const styles = StyleSheet.create({
   personDetail: { fontSize: 12, color: '#666', marginTop: 1 },
   personCode: { fontSize: 11, color: '#1A365D', marginTop: 3, fontWeight: 'bold', letterSpacing: 0.5 },
 
-  /* বিদ্যমান কার্ডে ভেক্টর যুক্ত করার বক্স */
   bindBox: {
     width: '100%',
     backgroundColor: '#fff',
