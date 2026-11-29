@@ -10,9 +10,7 @@ import { extractFaceVectorFromImage } from './faceVector';
 
 const QR_IDLE_MESSAGE = 'স্ক্যান করার জন্য ক্যামেরা নির্দেশ করুন...';
 const FACE_IDLE_MESSAGE = 'ফ্রেমের ভেতরে মুখ রেখে নিচের বাটনে চাপ দিয়ে ছবি তুলুন...';
-// সার্ভারে সমস্যা হলে এতক্ষণ (মিলিসেকেন্ড) পর আবার স্ক্যান করা যাবে
 const RETRY_DELAY_MS = 2500;
-// নিবন্ধনের (addnew.js) সাথে মিল রেখে ১:১ বর্গাকার ক্রপ মাপ
 const CROP_DP = 480;
 
 // ISO সময়কে পড়ার উপযোগী তারিখ-সময়ে রূপান্তর (দিন/মাস/বছর ঘণ্টা:মিনিট)
@@ -34,10 +32,9 @@ export default function QRScannerScreen({ onBack }) {
   const [selectedImage, setSelectedImage] = useState(null);
   const [isFaceProcessing, setIsFaceProcessing] = useState(false);
 
-  // স্ক্যান ফলাফল: { mode, status: 'success' | 'duplicate' | 'notfound' | 'low_confidence', person, code, similarityPercent, customMessage }
+  // স্ক্যান ফলাফল
   const [scanResult, setScanResult] = useState(null);
 
-  // ক্যামেরা একই কোড বারবার পড়ে, তাই একবার প্রসেস শুরু হলে লক রাখা হয়
   const processingRef = useRef(false);
   const cameraRef = useRef(null);
 
@@ -74,7 +71,6 @@ export default function QRScannerScreen({ onBack }) {
     try {
       const code = String(rawData === undefined || rawData === null ? '' : rawData).trim();
 
-      // সার্ভারের কোড ১২ ডিজিটের সংখ্যা; অন্য কিছু হলে সার্ভারে না গিয়েই বাদ
       if (!/^\d{12,13}$/.test(code)) {
         setScanResult({ mode: 'qr', status: 'notfound', code });
         return;
@@ -149,7 +145,7 @@ export default function QRScannerScreen({ onBack }) {
           person: null,
           code: '',
           similarityPercent: similarity,
-          customMessage: 'এটি সার্ভারে নিবন্ধিত নয়',
+          customMessage: `সার্ভারের ভেক্টরের সাথে সর্বোচ্চ মিল: ${similarity}% (কমপক্ষে ৫৫% প্রয়োজন)।`,
         });
       } else {
         // ৫০% থেকে ৫৪.৯% এর মধ্যে হলে (৫৫%-এর নিচে)
@@ -170,13 +166,11 @@ export default function QRScannerScreen({ onBack }) {
     }
   };
 
-  // ছবির আসল মাপ জানা (১:১ ক্রপের হিসাবের জন্য)
   const getImageSize = (uri) =>
     new Promise((resolve, reject) => {
       Image.getSize(uri, (w, h) => resolve({ w, h }), reject);
     });
 
-  // ফেস মোডে ক্যামেরা দিয়ে ছবি তোলা
   const captureFacePhoto = async () => {
     if (!cameraRef.current || isFaceProcessing) return;
 
@@ -199,7 +193,6 @@ export default function QRScannerScreen({ onBack }) {
     }
   };
 
-  // অদৃশ্য ভিউতে ছবি লোড হলে মাঝের ১:১ বর্গাকার অংশ কেটে ভেক্টর যাচাই করা
   const handleCropImageLoaded = () => {
     if (cropDoneRef.current || !cropJob) return;
     cropDoneRef.current = true;
@@ -218,7 +211,6 @@ export default function QRScannerScreen({ onBack }) {
     }, 120);
   };
 
-  // পরবর্তী স্ক্যানের জন্য সবকিছু রিসেট
   const resetScan = () => {
     processingRef.current = false;
     setIsFaceProcessing(false);
@@ -228,7 +220,6 @@ export default function QRScannerScreen({ onBack }) {
     setScannedData(scanMode === 'qr' ? QR_IDLE_MESSAGE : FACE_IDLE_MESSAGE);
   };
 
-  // গ্যালারি থেকে ছবি বাছাই (QR মোডে কিউআর ডিকোড করবে, Face মোডে ভেক্টর মিলিয়ে দেখবে)
   const pickImageFromGallery = async () => {
     try {
       const result = await ImagePicker.launchImageLibraryAsync({
@@ -248,7 +239,6 @@ export default function QRScannerScreen({ onBack }) {
           return;
         }
 
-        // QR মোড: ছবি থেকে কিউআর কোড ডিকোড করা
         setSelectedImage(imageUri);
         setScannedData('ছবি থেকে কিউআর কোড খোঁজা হচ্ছে...');
 
@@ -286,7 +276,6 @@ export default function QRScannerScreen({ onBack }) {
     return <View style={styles.container}><Text style={styles.errorText}>ক্যামেরার অনুমতি পাওয়া যায়নি!</Text></View>;
   }
 
-  // ফলাফল অনুযায়ী আইকন, রং ও বার্তা
   const isSuccess = scanResult && scanResult.status === 'success';
   const resultPerson = scanResult && scanResult.person;
 
@@ -357,7 +346,6 @@ export default function QRScannerScreen({ onBack }) {
           <CameraView
             ref={cameraRef}
             facing={cameraFacing}
-            // শুধু QR মোডে এবং ফলাফল না দেখানো অবস্থায় বারকোড স্ক্যান চলবে
             onBarcodeScanned={scanMode === 'qr' && !scanResult ? handleBarCodeScanned : undefined}
             barcodeScannerSettings={{
               barcodeTypes: ['qr', 'pdf417'],
@@ -485,7 +473,7 @@ export default function QRScannerScreen({ onBack }) {
         <Text style={styles.btnText}>গ্যালারি থেকে ছবি যুক্ত করুন</Text>
       </TouchableOpacity>
 
-      {/* অদৃশ্য ১:১ ক্রপ ভিউ: Face মোডে তোলা ছবির মাঝের বর্গ অংশ ক্যাপচার করার জন্য */}
+      {/* অদৃশ্য ১:১ ক্রপ ভিউ */}
       {cropJob ? (
         <View style={styles.cropOffscreen} pointerEvents="none">
           <View
