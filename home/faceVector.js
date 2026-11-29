@@ -2,6 +2,7 @@
 // ছবি থেকে শুধু মুখ শনাক্ত করে 112x112 সাইজে কেটে ১২৮-মাত্রার বায়োমেট্রিক ভেক্টর তৈরি করে
 
 import { Image } from 'react-native';
+import { Asset } from 'expo-asset';
 import FaceDetection from '@react-native-ml-kit/face-detection';
 import * as ImageManipulator from 'expo-image-manipulator';
 import { loadTensorflowModel } from 'react-native-fast-tflite';
@@ -13,14 +14,10 @@ let cachedTfliteModel = null;
 let modelLoadPromise = null;
 let customModelExtractor = null;
 
-/**
- * চাইলে বাইরে থেকে কাস্টম ভেক্টর রানার রেজিস্টার করা যাবে
- */
 export function registerFaceModelExtractor(extractorFn) {
   customModelExtractor = typeof extractorFn === 'function' ? extractorFn : null;
 }
 
-// ভেক্টরকে ১২৮-মাত্রায় মিলিয়ে L2-normalize করা
 export function normalizeVector(raw) {
   if (!Array.isArray(raw) || raw.length === 0) return null;
   const nums = raw.map((v) => Number(v));
@@ -42,24 +39,35 @@ export function normalizeVector(raw) {
   return resized.map((v) => Number((v / norm).toFixed(6)));
 }
 
-// MobileFaceNet (.tflite) মডেলটি মেমোরিতে লোড করে ক্যাশ রাখা
+// MobileFaceNet (.tflite) মডেলটি Asset থেকে লোড করে ক্যাশ রাখা
 async function getMobileFaceNetModel() {
   if (cachedTfliteModel) return cachedTfliteModel;
   if (!modelLoadPromise) {
-    modelLoadPromise = loadTensorflowModel(require('../assets/models/mobilefacenet.tflite'))
-      .then((model) => {
-        cachedTfliteModel = model;
-        return model;
-      })
-      .catch((err) => {
-        modelLoadPromise = null;
-        throw err;
-      });
+    modelLoadPromise = (async () => {
+      const asset = Asset.fromModule(require('../assets/models/mobilefacenet.tflite'));
+      if (!asset.localUri && !asset.uri) {
+        await asset.downloadAsync();
+      } else if (!asset.localUri) {
+        await asset.downloadAsync();
+      }
+
+      const modelSource = asset.localUri
+        ? { uri: asset.localUri }
+        : asset.uri
+        ? { uri: asset.uri }
+        : require('../assets/models/mobilefacenet.tflite');
+
+      const model = await loadTensorflowModel(modelSource);
+      cachedTfliteModel = model;
+      return model;
+    })().catch((err) => {
+      modelLoadPromise = null;
+      throw err;
+    });
   }
   return modelLoadPromise;
 }
 
-// ছবির আসল পিক্সেল মাপ (width, height) জানা
 function getImageDimensions(uri) {
   return new Promise((resolve, reject) => {
     Image.getSize(
@@ -70,7 +78,6 @@ function getImageDimensions(uri) {
   });
 }
 
-// 112x112 ক্রপ করা ছবির URI থেকে বাইনারি বাইট অ্যারে পড়া
 async function readImageBytes(imageUri) {
   const response = await fetch(imageUri);
   const blob = await response.blob();
@@ -122,8 +129,6 @@ async function readImageBytes(imageUri) {
     reader.readAsDataURL(blob);
   });
 }
-
-// ---------- 112x112 Baseline JPEG ডিকোডার (RGB পিক্সেল টেনসর তৈরির জন্য) ----------
 
 const DCT_ZIGZAG = new Uint8Array([
    0,  1,  8, 16,  9,  2,  3, 10,
@@ -495,7 +500,6 @@ function decodeBaselineJpeg(bytes) {
   return null;
 }
 
-// 112x112 RGB পিক্সেল থেকে MobileFaceNet ইনপুট টেনসর [1, 112, 112, 3] তৈরি: (pixel - 127.5) / 128.0
 function buildMobileFaceNetInputTensor(decoded) {
   const { width, height, rgb } = decoded;
   const totalPixels = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE;
@@ -517,10 +521,6 @@ function buildMobileFaceNetInputTensor(decoded) {
   return tensor;
 }
 
-/**
- * ছবির URI থেকে অন-ডিভাইস AI মডেল (ML Kit Face Detection + MobileFaceNet TFLite) চালিয়ে
- * ১২৮-মাত্রার বায়োমেট্রিক ফেস ভেক্টর বের করে।
- */
 export async function extractFaceVectorFromImage(imageUri) {
   if (!imageUri) {
     return { ok: false, reason: 'NO_IMAGE', message: 'কোনো ছবি দেওয়া হয়নি।' };
@@ -535,7 +535,6 @@ export async function extractFaceVectorFromImage(imageUri) {
       }
     }
 
-    // ধাপ ১: ML Kit দিয়ে ছবিতে মুখ শনাক্ত করা
     const faces = await FaceDetection.detect(imageUri, {
       performanceMode: 'accurate',
       landmarkMode: 'none',
@@ -569,7 +568,6 @@ export async function extractFaceVectorFromImage(imageUri) {
       };
     }
 
-    // ধাপ ২: ছবির আসল মাপ নিয়ে মুখের অংশটুকু সামান্য মার্জিনসহ কেটে 112x112 করা
     const { width: imgW, height: imgH } = await getImageDimensions(imageUri);
     const padX = faceFrame.width * 0.12;
     const padY = faceFrame.height * 0.12;
@@ -591,7 +589,6 @@ export async function extractFaceVectorFromImage(imageUri) {
       { compress: 1, format: ImageManipulator.SaveFormat.JPEG }
     );
 
-    // ধাপ ৩: 112x112 ক্রপ করা মুখের পিক্সেল থেকে Float32 টেনসর তৈরি
     const bytes = await readImageBytes(croppedFace.uri);
     const decoded = decodeBaselineJpeg(bytes);
     if (!decoded) {
@@ -604,7 +601,6 @@ export async function extractFaceVectorFromImage(imageUri) {
 
     const inputTensor = buildMobileFaceNetInputTensor(decoded);
 
-    // ধাপ ৪: MobileFaceNet TFLite মডেল চালিয়ে ১২৮-মাত্রার বায়োমেট্রিক ভেক্টর বের করা
     const model = await getMobileFaceNetModel();
     const outputs = await model.run([inputTensor]);
 
@@ -633,7 +629,7 @@ export async function extractFaceVectorFromImage(imageUri) {
     return {
       ok: false,
       reason: 'AI_ERROR',
-      message: 'AI মুখ শনাক্তকরণে সমস্যা হয়েছে (নতুন নেটিভ বিল্ড ইনস্টল করা আছে কিনা দেখুন)।',
+      message: error && error.message ? `AI ত্রুটি: ${error.message}` : 'AI মুখ শনাক্তকরণে সমস্যা হয়েছে।',
     };
   }
 }
