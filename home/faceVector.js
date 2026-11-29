@@ -636,4 +636,4 @@ export async function extractFaceVectorFromImage(imageUri) {
       message: 'AI মুখ শনাক্তকরণে সমস্যা হয়েছে (নতুন নেটিভ বিল্ড ইনস্টল করা আছে কিনা দেখুন)।',
     };
   }
-    }
+}
