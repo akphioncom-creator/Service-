@@ -265,18 +265,24 @@ export default function AddNewScreen({ onNext, onBack }) {
   // ছবি এডিট বা ক্রপ হওয়ার সাথে সাথেই অন-ডিভাইস AI দিয়ে মুখের বায়োমেট্রিক ভেক্টর বের করা
   const processEditedPhoto = async (editedUri) => {
     const jobId = ++vectorJobRef.current;
+    console.log(`[AddNew] ছবি প্রস্তুত হয়েছে, ভেক্টর ইঞ্জিন শুরু হচ্ছে (jobId=${jobId}): ${editedUri}`);
     setImage(editedUri);
     setFaceVector(null);
     setVectorStatus('extracting');
     setVectorMessage('AI দিয়ে মুখ শনাক্ত ও ভেক্টর তৈরি হচ্ছে...');
 
-    const res = await extractFaceVectorFromImage(editedUri);
+    const res = await extractFaceVectorFromImage(editedUri, (progressText) => {
+      if (jobId === vectorJobRef.current && progressText) {
+        setVectorMessage(progressText);
+      }
+    });
     if (jobId !== vectorJobRef.current) return null;
 
     if (res.ok && res.vector) {
+      const sec = res.durationMs ? ` (${(res.durationMs / 1000).toFixed(2)}s)` : '';
       setFaceVector(res.vector);
       setVectorStatus('ready');
-      setVectorMessage('AI মুখের ভেক্টর প্রস্তুত (সার্ভারে সংরক্ষণ হবে) ✓');
+      setVectorMessage(`AI মুখের ভেক্টর প্রস্তুত${sec} ✓`);
       return res.vector;
     }
 
@@ -467,6 +473,7 @@ export default function AddNewScreen({ onNext, onBack }) {
 
   const pickImageFromGallery = async () => {
     try {
+      console.log('[AddNew] গ্যালারি খোলা হচ্ছে...');
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ImagePicker.MediaTypeOptions.Images,
         allowsEditing: true,
@@ -475,6 +482,7 @@ export default function AddNewScreen({ onNext, onBack }) {
       });
 
       if (!result.canceled && result.assets && result.assets[0]) {
+        console.log('[AddNew] গ্যালারি থেকে ছবি নেওয়া হয়েছে');
         await processEditedPhoto(result.assets[0].uri);
       }
     } catch (error) {
@@ -515,10 +523,14 @@ export default function AddNewScreen({ onNext, onBack }) {
     if (!cameraRef.current || isCapturing) return;
 
     setIsCapturing(true);
+    const t0 = Date.now();
+    console.log('[AddNew] ক্যামেরা শাটার চাপানো হয়েছে...');
     try {
       const photo = await cameraRef.current.takePictureAsync({ quality: 0.9 });
+      console.log(`[AddNew] takePictureAsync সম্পন্ন (+${Date.now() - t0}ms)`);
       if (photo && photo.uri) {
         const size = await getImageSize(photo.uri);
+        console.log(`[AddNew] ছবির মাপ: ${size.w}x${size.h}, অফস্ক্রিন ক্রপ শুরু হচ্ছে...`);
         cropDoneRef.current = false;
         setCropJob({ uri: photo.uri, w: size.w, h: size.h });
         return;
@@ -536,8 +548,11 @@ export default function AddNewScreen({ onNext, onBack }) {
     cropDoneRef.current = true;
 
     setTimeout(async () => {
+      const t0 = Date.now();
+      console.log('[AddNew] captureRef দিয়ে স্কয়ার ক্রপ শুরু হচ্ছে...');
       try {
         const croppedUri = await captureRef(cropRef, { format: 'jpg', quality: 0.9 });
+        console.log(`[AddNew] captureRef ক্রপ সম্পন্ন (+${Date.now() - t0}ms)`);
         setCameraVisible(false);
         await processEditedPhoto(croppedUri);
       } catch (error) {
