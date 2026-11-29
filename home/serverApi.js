@@ -5,10 +5,11 @@ import API from '../apiConfig';
 const TOKEN_KEY = 'server_auth_token';
 const TIMEOUT_MS = 50000; // রেন্ডার সার্ভারের কোল্ড স্টার্ট বা স্লো নেটওয়ার্কের কথা মাথায় রেখে সময় বাড়িয়ে ৫০ সেকেন্ড করা হয়েছে
 const NETWORK_ERROR_MESSAGE = 'সার্ভারের সাথে যোগাযোগ করা যায়নি। ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।';
+const EXPECTED_VECTOR_DIM = 128;
 
 // ভেক্টর অ্যারে যাচাই ও পরিষ্কার সংখ্যায় রূপান্তর
 function sanitizeFaceVector(vector) {
-  if (!Array.isArray(vector) || vector.length === 0) return null;
+  if (!Array.isArray(vector) || vector.length !== EXPECTED_VECTOR_DIM) return null;
   const cleaned = vector.map((v) => Number(v));
   if (cleaned.some((n) => !Number.isFinite(n))) return null;
   return cleaned;
@@ -223,7 +224,7 @@ export async function sendRegistrationToServer(item) {
   }
 }
 
-// নির্দিষ্ট কার্ডের এডিট করা ছবির ভেক্টর সার্ভারে স্থায়ীভাবে সেভ বা আপডেট করা (সম্ভাব্য রুট ও মেথড ফলব্যাকসহ)
+// নির্দিষ্ট কার্ডের এডিট করা ছবির ভেক্টর সার্ভারে স্থায়ীভাবে সেভ বা আপডেট করা
 export async function saveFaceVectorOnServer(uniqueCode, faceVector) {
   try {
     const cleanCode = String(uniqueCode || '').trim();
@@ -233,50 +234,35 @@ export async function saveFaceVectorOnServer(uniqueCode, faceVector) {
       return { ok: false, status: 400, message: 'কার্ড কোড বা ভেক্টর সঠিক নয়।' };
     }
 
-    const baseCardUrl = API.card(cleanCode);
-    const candidates = [
-      { url: `${baseCardUrl}/face-vector`, method: 'PUT' },
-      { url: `${baseCardUrl}/face-vector`, method: 'POST' },
-      { url: `${baseCardUrl}/face`, method: 'PUT' },
-      { url: `${baseCardUrl}/face`, method: 'POST' },
-    ];
+    const url =
+      typeof API.cardFaceVector === 'function'
+        ? API.cardFaceVector(cleanCode)
+        : `${API.card(cleanCode)}/face-vector`;
 
-    let lastFail = { ok: false, status: 404, message: 'ভেক্টর সংরক্ষণ করা যায়নি।' };
+    const res = await authedFetch(url, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        uniqueCode: cleanCode,
+        faceVector: validVector,
+        vector: validVector,
+      }),
+    });
 
-    for (let i = 0; i < candidates.length; i += 1) {
-      const ep = candidates[i];
-      const res = await authedFetch(ep.url, {
-        method: ep.method,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          uniqueCode: cleanCode,
-          faceVector: validVector,
-          vector: validVector,
-        }),
-      });
+    const json = await res.json().catch(() => ({}));
 
-      const json = await res.json().catch(() => ({}));
-
-      if (res.ok) {
-        return {
-          ok: true,
-          card: json.card || { uniqueCode: cleanCode, hasFace: true },
-        };
-      }
-
-      lastFail = {
-        ok: false,
-        status: res.status,
-        message: json.error || json.message || `ভেক্টর সংরক্ষণ ব্যর্থ (${res.status})।`,
+    if (res.ok) {
+      return {
+        ok: true,
+        card: json.card || { uniqueCode: cleanCode, hasFace: true },
       };
-
-      // রুট বা মেথড না মিললে পরবর্তী সম্ভাব্য এন্ডপয়েন্ট চেষ্টা করবে; অন্য এররে লুপ ভাঙবে
-      if (res.status !== 404 && res.status !== 405) {
-        break;
-      }
     }
 
-    return lastFail;
+    return {
+      ok: false,
+      status: res.status,
+      message: json.error || json.message || `ভেক্টর সংরক্ষণ ব্যর্থ (${res.status})।`,
+    };
   } catch (error) {
     console.error('saveFaceVectorOnServer error:', error);
     return { ok: false, status: 0, message: NETWORK_ERROR_MESSAGE };
@@ -295,7 +281,10 @@ export async function saveFaceVectorByNidOrCode(nidOrCode, faceVector) {
       return { ok: false, status: 400, message: 'ভেক্টর সঠিক নয়।' };
     }
 
-    const res = await authedFetch(`${API.cards()}/face-bind`, {
+    const bindUrl =
+      typeof API.faceBind === 'function' ? API.faceBind() : `${API.cards()}/face-bind`;
+
+    const res = await authedFetch(bindUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ nidOrCode: cleanKey, faceVector: validVector }),
@@ -399,7 +388,10 @@ export async function scanCardOnServer(code) {
 export async function searchFaceOnServer(faceVector) {
   try {
     const validVector = sanitizeFaceVector(faceVector);
-    const res = await authedFetch(`${API.cards()}/face-search`, {
+    const searchUrl =
+      typeof API.faceSearch === 'function' ? API.faceSearch() : `${API.cards()}/face-search`;
+
+    const res = await authedFetch(searchUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ faceVector: validVector || faceVector }),
