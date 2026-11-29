@@ -24,6 +24,8 @@ const FACE_IDLE_MESSAGE = 'ফ্রেমের ভেতরে মুখ র�
 const RETRY_DELAY_MS = 2500;
 const CROP_DP = 480;
 const STORAGE_KEY = 'smart_cards_data';
+const FACE_MATCH_THRESHOLD = 65; // ৬৫% বা তার বেশি মিললে নিবন্ধিত ব্যক্তি হিসেবে শনাক্ত হবে
+const FACE_PARTIAL_THRESHOLD = 55; // ৫৫% থেকে ৬৪.৯% পর্যন্ত আংশিক মিল
 
 // ক্যামেরা ঘুরানোর জন্য শুধুমাত্র রোটেশন আইকন (কোনো লেখা ছাড়া)
 function RotateIcon({ size = 22, color = '#fff' }) {
@@ -128,44 +130,93 @@ const normalizeSimilarityPercent = (result) => {
   return 0;
 };
 
-// লোকাল স্টোরেজে স্ক্যান স্ট্যাটাস আপডেট বা পড়া
-const syncLocalScanStatus = async (card, forceMarkScanned = false) => {
+// লোকাল স্টোরেজে স্ক্যান স্ট্যাটাস ও মুখের ভেক্টর সংরক্ষণ/আপডেট করা (যাতে দ্বিতীয়বার স্ক্যানে ডুপ্লিকেট সঠিকভাবে ধরা পড়ে)
+const syncLocalScanStatus = async (card, forceMarkScanned = false, fallbackVector = null) => {
   if (!card) return { status: 'success', person: card };
   const targetCode = toEnglishDigits(card.uniqueCode || card.unique_code).trim();
   const targetNid = toEnglishDigits(card.nid).trim();
+  const validFallbackVec =
+    Array.isArray(fallbackVector) && fallbackVector.length > 0 ? fallbackVector : null;
+  const cardVec =
+    Array.isArray(card.faceVector) && card.faceVector.length > 0 ? card.faceVector : null;
 
   try {
     const raw = await AsyncStorage.getItem(STORAGE_KEY);
     const list = raw ? JSON.parse(raw) : [];
-    if (Array.isArray(list)) {
-      const idx = list.findIndex((it) => {
-        if (!it) return false;
-        const c = toEnglishDigits(it.uniqueCode || it.unique_code).trim();
-        const n = toEnglishDigits(it.nid).trim();
-        return (targetCode && c === targetCode) || (targetNid && n === targetNid);
-      });
+    const safeList = Array.isArray(list) ? list : [];
 
-      if (idx !== -1) {
-        const existing = list[idx];
-        const prevScannedAt = card.scannedAt || card.scanned_at || existing.scannedAt || existing.scanned_at;
+    const idx = safeList.findIndex((it) => {
+      if (!it) return false;
+      const c = toEnglishDigits(it.uniqueCode || it.unique_code).trim();
+      const n = toEnglishDigits(it.nid).trim();
+      return (targetCode && c === targetCode) || (targetNid && n === targetNid);
+    });
 
-        if (prevScannedAt && !forceMarkScanned) {
-          return {
-            status: 'duplicate',
-            person: { ...existing, ...card, scannedAt: prevScannedAt },
-          };
-        }
+    if (idx !== -1) {
+      const existing = safeList[idx];
+      const existingVec =
+        Array.isArray(existing.faceVector) && existing.faceVector.length > 0
+          ? existing.faceVector
+          : null;
+      const preservedVector = existingVec || cardVec || validFallbackVec || null;
+      const prevScannedAt =
+        card.scannedAt || card.scanned_at || existing.scannedAt || existing.scanned_at;
 
-        const nowIso = prevScannedAt || new Date().toISOString();
-        const updatedRecord = { ...existing, ...card, scannedAt: nowIso };
-        list[idx] = updatedRecord;
-        await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(list));
+      if (prevScannedAt && !forceMarkScanned) {
+        const mergedDuplicate = {
+          ...existing,
+          ...card,
+          faceVector: preservedVector,
+          hasFace: Boolean(preservedVector || existing.hasFace || card.hasFace),
+          scannedAt: prevScannedAt,
+        };
+        safeList[idx] = mergedDuplicate;
+        await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(safeList));
         return {
-          status: 'success',
-          person: updatedRecord,
+          status: 'duplicate',
+          person: mergedDuplicate,
         };
       }
+
+      const nowIso = prevScannedAt || new Date().toISOString();
+      const updatedRecord = {
+        ...existing,
+        ...card,
+        faceVector: preservedVector,
+        hasFace: Boolean(preservedVector || existing.hasFace || card.hasFace),
+        scannedAt: nowIso,
+      };
+      safeList[idx] = updatedRecord;
+      await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(safeList));
+      return {
+        status: 'success',
+        person: updatedRecord,
+      };
     }
+
+    // কার্ডটি আগে লোকাল স্টোরেজে না থাকলে (যেমন সার্ভার থেকে তৈরি কার্ড) ভেক্টরসহ সংরক্ষণ করা
+    const preservedVector = cardVec || validFallbackVec || null;
+    const existingScannedAt = card.scannedAt || card.scanned_at;
+    const isAlreadyScanned = Boolean(existingScannedAt && !forceMarkScanned);
+    const nowIso = existingScannedAt || new Date().toISOString();
+
+    const newRecord = {
+      ...card,
+      id: card.id || targetCode || targetNid || String(Date.now()),
+      uniqueCode: targetCode || card.uniqueCode || '',
+      nid: targetNid || card.nid || '',
+      faceVector: preservedVector,
+      hasFace: Boolean(preservedVector || card.hasFace),
+      scannedAt: nowIso,
+    };
+
+    safeList.unshift(newRecord);
+    await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(safeList.slice(0, 2000)));
+
+    return {
+      status: isAlreadyScanned ? 'duplicate' : 'success',
+      person: newRecord,
+    };
   } catch (_) {}
 
   const existingScannedAt = card.scannedAt || card.scanned_at;
@@ -204,7 +255,7 @@ const searchFaceLocally = async (queryVector) => {
     }
 
     return {
-      match: Boolean(bestCard && bestSim >= 55),
+      match: Boolean(bestCard && bestSim >= FACE_MATCH_THRESHOLD),
       similarity: bestSim,
       card: bestCard,
       localCount,
@@ -311,7 +362,7 @@ export default function QRScannerScreen({ onBack }) {
       }
 
       if (result.card) {
-        await syncLocalScanStatus(result.card, result.status === 'success');
+        await syncLocalScanStatus(result.card, result.status === 'success', null);
       }
 
       setScanResult({ mode: 'qr', status: result.status, person: result.card, code });
@@ -330,7 +381,12 @@ export default function QRScannerScreen({ onBack }) {
   };
 
   // মুখ মিলে গেলে কার্ডের uniqueCode দিয়ে সার্ভারে স্ক্যান স্ট্যাটাস রেকর্ড ও ডুপ্লিকেট যাচাই করা
-  const finalizeFaceMatchScan = async (matchedCard, similarityPercent) => {
+  const finalizeFaceMatchScan = async (
+    matchedCard,
+    similarityPercent,
+    matchedFromLocal = false,
+    queryVector = null
+  ) => {
     const matchedCode = toEnglishDigits(
       (matchedCard && (matchedCard.uniqueCode || matchedCard.unique_code)) || ''
     ).trim();
@@ -338,9 +394,12 @@ export default function QRScannerScreen({ onBack }) {
     if (/^\d{12,13}$/.test(matchedCode)) {
       setScannedData('কার্ডের স্ক্যান অবস্থা যাচাই ও রেকর্ড হচ্ছে...');
       const serverScan = await scanCardOnServer(matchedCode);
-      if (serverScan.ok) {
-        const finalCard = serverScan.card || matchedCard;
-        await syncLocalScanStatus(finalCard, serverScan.status === 'success');
+      if (
+        serverScan.ok &&
+        (serverScan.status === 'success' || serverScan.status === 'duplicate')
+      ) {
+        const finalCard = { ...matchedCard, ...(serverScan.card || {}) };
+        await syncLocalScanStatus(finalCard, serverScan.status === 'success', queryVector);
         setScanResult({
           mode: 'face',
           status: serverScan.status, // প্রথমবার 'success', দ্বিতীয়বার 'duplicate'
@@ -352,14 +411,18 @@ export default function QRScannerScreen({ onBack }) {
       }
     }
 
-    // সার্ভার অফলাইন থাকলে লোকাল স্ট্যাটাস অনুযায়ী প্রথম/দ্বিতীয়বার নির্ধারণ
-    const localOutcome = await syncLocalScanStatus(matchedCard, false);
+    // সার্ভার অফলাইন থাকলে বা কার্ডটি এখনো সার্ভারে সিঙ্ক না হয়ে থাকলে লোকাল স্ট্যাটাস অনুযায়ী নির্ধারণ
+    const localOutcome = await syncLocalScanStatus(matchedCard, false, queryVector);
     setScanResult({
       mode: 'face',
       status: localOutcome.status,
       person: localOutcome.person,
       code: matchedCode,
       similarityPercent,
+      customMessage:
+        localOutcome.status === 'success' && matchedFromLocal
+          ? 'লোকাল ব্যাকআপ ভেক্টর থেকে যাচাই সফল হয়েছে (তথ্যটি সার্ভারে ইমপোর্ট/সিঙ্ক করুন)।'
+          : undefined,
     });
   };
 
@@ -398,7 +461,12 @@ export default function QRScannerScreen({ onBack }) {
         // সার্ভার অফলাইন বা ত্রুটি দিলে লোকাল স্টোরেজে থাকা ভেক্টর দিয়ে যাচাই করা
         const localFallback = await searchFaceLocally(extracted.vector);
         if (localFallback.match && localFallback.card) {
-          await finalizeFaceMatchScan(localFallback.card, localFallback.similarity);
+          await finalizeFaceMatchScan(
+            localFallback.card,
+            localFallback.similarity,
+            true,
+            extracted.vector
+          );
           return;
         }
         setScannedData('ত্রুটি: ' + result.message);
@@ -411,26 +479,53 @@ export default function QRScannerScreen({ onBack }) {
           ? Number(result.totalVectors)
           : null;
 
-      // সার্ভার সরাসরি match: true দিলে অথবা ৫৫% বা তার বেশি মিললে নিবন্ধিত ব্যক্তি হিসেবে শনাক্ত হবে এবং স্ক্যান রেকর্ড হবে
-      if ((result.match && result.card) || (similarity >= 55 && result.card)) {
+      // সার্ভার সরাসরি ডুপ্লিকেট বা আগেই স্ক্যানকৃত কার্ড হিসেবে ফেরত দিলে
+      if ((result.status === 'duplicate' || result.alreadyScanned) && result.card) {
         const finalSim = similarity > 0 ? similarity : 100;
-        await finalizeFaceMatchScan(result.card, finalSim);
+        const synced = await syncLocalScanStatus(result.card, false, extracted.vector);
+        const dupCode = toEnglishDigits(
+          result.card.uniqueCode || result.card.unique_code || ''
+        ).trim();
+        setScanResult({
+          mode: 'face',
+          status: 'duplicate',
+          person: synced.person,
+          code: dupCode,
+          similarityPercent: finalSim,
+        });
         return;
       }
 
-      // সার্ভারে না মিললে ফোনের লোকাল ব্যাকআপ ভেক্টরে মিল আছে কি না যাচাই করা
+      // ৬৫% বা তার বেশি মিললে নিবন্ধিত ব্যক্তি হিসেবে শনাক্ত হবে এবং স্ক্যান রেকর্ড হবে
+      if (
+        (result.match && similarity >= FACE_MATCH_THRESHOLD && result.card) ||
+        (similarity >= FACE_MATCH_THRESHOLD && result.card)
+      ) {
+        const finalSim = similarity > 0 ? similarity : 100;
+        await finalizeFaceMatchScan(result.card, finalSim, false, extracted.vector);
+        return;
+      }
+
+      // সার্ভারে না মিললে (বা স্ক্যানকৃত কার্ড সার্ভার বাদ দিলে) ফোনের লোকাল ভেক্টরে মিল যাচাই করা
       const localCheck = await searchFaceLocally(extracted.vector);
       if (localCheck.match && localCheck.card) {
-        await finalizeFaceMatchScan(localCheck.card, localCheck.similarity);
+        await finalizeFaceMatchScan(
+          localCheck.card,
+          localCheck.similarity,
+          true,
+          extracted.vector
+        );
         return;
       }
 
       const effectiveSim = Math.max(similarity, localCheck.similarity || 0);
 
-      if (effectiveSim < 50) {
-        let hint = `সর্বোচ্চ মিল: ${effectiveSim}% (কমপক্ষে ৫৫% প্রয়োজন)।`;
-        if (totalVectors === 0) {
+      if (effectiveSim < FACE_PARTIAL_THRESHOLD) {
+        let hint = `সর্বোচ্চ মিল: ${effectiveSim}% (কমপক্ষে ${FACE_MATCH_THRESHOLD}% প্রয়োজন)।`;
+        if (totalVectors === 0 && localCheck.localCount === 0) {
           hint = 'সার্ভারে এখনো কোনো কার্ডে AI ভেক্টর নিবন্ধিত নেই।';
+        } else if (totalVectors === 0) {
+          hint = 'সার্ভারে এখনো কোনো AI ভেক্টর আপলোড নেই (All Person List থেকে ব্যাকআপ ইমপোর্ট করুন)।';
         } else if (effectiveSim === 0) {
           hint = `সর্বোচ্চ মিল: 0%${totalVectors !== null ? ` (সার্ভারে ভেক্টর সংখ্যা: ${totalVectors})` : ''}। এই মুখের ভেক্টর সার্ভারে নিবন্ধিত নেই।`;
         }
@@ -450,7 +545,7 @@ export default function QRScannerScreen({ onBack }) {
           person: null,
           code: '',
           similarityPercent: effectiveSim,
-          customMessage: `মুখের মিল ${effectiveSim}% পাওয়া গেছে (কমপক্ষে ৫৫% মিল প্রয়োজন)। আবার স্পষ্ট ছবি তুলুন।`,
+          customMessage: `মুখের মিল ${effectiveSim}% পাওয়া গেছে (কমপক্ষে ${FACE_MATCH_THRESHOLD}% মিল প্রয়োজন)। পর্যাপ্ত আলোতে মুখ সোজা রেখে আবার ছবি তুলুন।`,
         });
       }
     } catch (error) {
@@ -604,8 +699,7 @@ export default function QRScannerScreen({ onBack }) {
 
     if (scanResult.status === 'success') {
       resultTitle = `নিবন্ধিত ব্যক্তি${matchBadge}`;
-      resultMessage =
-        scanResult.customMessage || 'প্রথমবার স্ক্যান সফল হয়েছে।';
+      resultMessage = scanResult.customMessage || 'প্রথমবার স্ক্যান সফল হয়েছে।';
     } else if (scanResult.status === 'duplicate') {
       resultTitle = `কার্ড আগেই স্ক্যান করা হয়েছে${matchBadge}`;
       resultMessage =
@@ -614,7 +708,7 @@ export default function QRScannerScreen({ onBack }) {
           : 'এই কার্ড দ্বিতীয়বার ব্যবহার করা যাবে না।';
     } else if (scanResult.status === 'low_confidence') {
       resultTitle = 'মুখের মিল পর্যাপ্ত নয়';
-      resultMessage = scanResult.customMessage || 'কমপক্ষে ৫৫% মিল প্রয়োজন।';
+      resultMessage = scanResult.customMessage || `কমপক্ষে ${FACE_MATCH_THRESHOLD}% মিল প্রয়োজন।`;
     } else {
       resultTitle = scanResult.mode === 'face' ? 'এটি সার্ভারে নিবন্ধিত নয়' : 'কার্ডের তথ্য মেলেনি';
       resultMessage = scanResult.customMessage || 'এই ব্যক্তি নিবন্ধিত নন।';
