@@ -9,6 +9,8 @@ import {
   ActivityIndicator,
   TextInput,
   Alert,
+  Animated,
+  Easing,
 } from 'react-native';
 import { CameraView, Camera, useCameraPermissions } from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
@@ -24,6 +26,48 @@ const FACE_IDLE_MESSAGE = 'ফ্রেমের ভেতরে মুখ র�
 const RETRY_DELAY_MS = 2500;
 const CROP_DP = 480;
 const STORAGE_KEY = 'smart_cards_data';
+
+// ক্যামেরা ঘুরানোর জন্য শুধুমাত্র রোটেশন আইকন (কোনো লেখা ছাড়া)
+function RotateIcon({ size = 22, color = '#fff' }) {
+  const w = Math.max(2, Math.round(size * 0.12));
+  const hs = Math.round(size * 0.42);
+  const r = size / 2 - w / 2;
+  const c = size / 2;
+  const theta = (315 * Math.PI) / 180;
+  const px = c + r * Math.sin(theta);
+  const py = c - r * Math.cos(theta);
+
+  return (
+    <View style={{ width: size, height: size }}>
+      <View
+        style={{
+          width: size,
+          height: size,
+          borderRadius: size / 2,
+          borderWidth: w,
+          borderColor: color,
+          borderTopColor: 'transparent',
+        }}
+      />
+      <View
+        style={{
+          position: 'absolute',
+          left: px - hs / 2,
+          top: py - hs / 2,
+          width: 0,
+          height: 0,
+          borderLeftWidth: hs / 2,
+          borderRightWidth: hs / 2,
+          borderBottomWidth: hs,
+          borderLeftColor: 'transparent',
+          borderRightColor: 'transparent',
+          borderBottomColor: color,
+          transform: [{ rotate: '45deg' }],
+        }}
+      />
+    </View>
+  );
+}
 
 const toEnglishDigits = (text) =>
   String(text || '').replace(/[০-৯]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x09e6 + 48));
@@ -76,7 +120,6 @@ const normalizeSimilarityPercent = (result) => {
     if (raw !== undefined && raw !== null && raw !== '') {
       const num = Number(raw);
       if (Number.isFinite(num)) {
-        // সার্ভার ০ থেকে ১ স্কেলে (যেমন 0.84) পাঠালে সেটিকে ৮৪%-এ রূপান্তর করা
         if (num > 0 && num <= 1) {
           return Math.round(num * 1000) / 10;
         }
@@ -85,6 +128,56 @@ const normalizeSimilarityPercent = (result) => {
     }
   }
   return 0;
+};
+
+// লোকাল স্টোরেজে স্ক্যান স্ট্যাটাস আপডেট বা পড়া
+const syncLocalScanStatus = async (card, forceMarkScanned = false) => {
+  if (!card) return { status: 'success', person: card };
+  const targetCode = toEnglishDigits(card.uniqueCode || card.unique_code).trim();
+  const targetNid = toEnglishDigits(card.nid).trim();
+
+  try {
+    const raw = await AsyncStorage.getItem(STORAGE_KEY);
+    const list = raw ? JSON.parse(raw) : [];
+    if (Array.isArray(list)) {
+      const idx = list.findIndex((it) => {
+        if (!it) return false;
+        const c = toEnglishDigits(it.uniqueCode || it.unique_code).trim();
+        const n = toEnglishDigits(it.nid).trim();
+        return (targetCode && c === targetCode) || (targetNid && n === targetNid);
+      });
+
+      if (idx !== -1) {
+        const existing = list[idx];
+        const prevScannedAt = card.scannedAt || card.scanned_at || existing.scannedAt || existing.scanned_at;
+
+        if (prevScannedAt && !forceMarkScanned) {
+          return {
+            status: 'duplicate',
+            person: { ...existing, ...card, scannedAt: prevScannedAt },
+          };
+        }
+
+        const nowIso = prevScannedAt || new Date().toISOString();
+        const updatedRecord = { ...existing, ...card, scannedAt: nowIso };
+        list[idx] = updatedRecord;
+        await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(list));
+        return {
+          status: 'success',
+          person: updatedRecord,
+        };
+      }
+    }
+  } catch (_) {}
+
+  const existingScannedAt = card.scannedAt || card.scanned_at;
+  if (existingScannedAt && !forceMarkScanned) {
+    return { status: 'duplicate', person: { ...card, scannedAt: existingScannedAt } };
+  }
+  return {
+    status: 'success',
+    person: { ...card, scannedAt: existingScannedAt || new Date().toISOString() },
+  };
 };
 
 // ফোনের লোকাল স্টোরেজে সংরক্ষিত ভেক্টরগুলোর সাথে মুখ মিলিয়ে দেখা
@@ -142,6 +235,8 @@ export default function QRScannerScreen({ onBack }) {
 
   const processingRef = useRef(false);
   const cameraRef = useRef(null);
+  const spinValue = useRef(new Animated.Value(0)).current;
+  const spinCountRef = useRef(0);
 
   const [cropJob, setCropJob] = useState(null);
   const cropRef = useRef(null);
@@ -172,6 +267,19 @@ export default function QRScannerScreen({ onBack }) {
       active = false;
     };
   }, [cameraPermission, requestCameraPermission]);
+
+  const toggleCameraFacing = () => {
+    setCameraFacing((prev) => (prev === 'back' ? 'front' : 'back'));
+    spinCountRef.current += 1;
+    Animated.timing(spinValue, {
+      toValue: spinCountRef.current,
+      duration: 380,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start();
+  };
+
+  const spin = spinValue.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '180deg'] });
 
   const switchMode = (nextMode) => {
     if (nextMode === scanMode) return;
@@ -210,6 +318,10 @@ export default function QRScannerScreen({ onBack }) {
         return;
       }
 
+      if (result.card) {
+        await syncLocalScanStatus(result.card, result.status === 'success');
+      }
+
       setScanResult({ mode: 'qr', status: result.status, person: result.card, code });
     } catch (error) {
       console.error('Scan process error:', error);
@@ -223,6 +335,40 @@ export default function QRScannerScreen({ onBack }) {
   const handleBarCodeScanned = ({ type, data }) => {
     if (scanMode !== 'qr') return;
     processScan(data);
+  };
+
+  // মুখ মিলে গেলে কার্ডের uniqueCode দিয়ে সার্ভারে স্ক্যান স্ট্যাটাস রেকর্ড ও ডুপ্লিকেট যাচাই করা
+  const finalizeFaceMatchScan = async (matchedCard, similarityPercent) => {
+    const matchedCode = toEnglishDigits(
+      (matchedCard && (matchedCard.uniqueCode || matchedCard.unique_code)) || ''
+    ).trim();
+
+    if (/^\d{12,13}$/.test(matchedCode)) {
+      setScannedData('কার্ডের স্ক্যান অবস্থা যাচাই ও রেকর্ড হচ্ছে...');
+      const serverScan = await scanCardOnServer(matchedCode);
+      if (serverScan.ok) {
+        const finalCard = serverScan.card || matchedCard;
+        await syncLocalScanStatus(finalCard, serverScan.status === 'success');
+        setScanResult({
+          mode: 'face',
+          status: serverScan.status, // প্রথমবার 'success', দ্বিতীয়বার 'duplicate'
+          person: finalCard,
+          code: matchedCode,
+          similarityPercent,
+        });
+        return;
+      }
+    }
+
+    // সার্ভার অফলাইন থাকলে লোকাল স্ট্যাটাস অনুযায়ী প্রথম/দ্বিতীয়বার নির্ধারণ
+    const localOutcome = await syncLocalScanStatus(matchedCard, false);
+    setScanResult({
+      mode: 'face',
+      status: localOutcome.status,
+      person: localOutcome.person,
+      code: matchedCode,
+      similarityPercent,
+    });
   };
 
   // ছবি থেকে অন-ডিভাইস AI দিয়ে মুখের ভেক্টর বের করে সার্ভারে থাকা ভেক্টরগুলোর সাথে মিলিয়ে দেখা
@@ -262,14 +408,7 @@ export default function QRScannerScreen({ onBack }) {
         // সার্ভার অফলাইন বা ত্রুটি দিলে লোকাল স্টোরেজে থাকা ভেক্টর দিয়ে যাচাই করা
         const localFallback = await searchFaceLocally(extracted.vector);
         if (localFallback.match && localFallback.card) {
-          setScanResult({
-            mode: 'face',
-            status: 'success',
-            person: localFallback.card,
-            code: localFallback.card.uniqueCode || '',
-            similarityPercent: localFallback.similarity,
-            customMessage: 'অফলাইন লোকাল ভেক্টর যাচাই সফল হয়েছে।',
-          });
+          await finalizeFaceMatchScan(localFallback.card, localFallback.similarity);
           return;
         }
         setScannedData('ত্রুটি: ' + result.message);
@@ -282,29 +421,17 @@ export default function QRScannerScreen({ onBack }) {
           ? Number(result.totalVectors)
           : null;
 
-      // সার্ভার সরাসরি match: true দিলে অথবা ৫৫% বা তার বেশি মিললে নিবন্ধিত ব্যক্তি হিসেবে শনাক্ত হবে
+      // সার্ভার সরাসরি match: true দিলে অথবা ৫৫% বা তার বেশি মিললে নিবন্ধিত ব্যক্তি হিসেবে শনাক্ত হবে এবং স্ক্যান রেকর্ড হবে
       if ((result.match && result.card) || (similarity >= 55 && result.card)) {
-        setScanResult({
-          mode: 'face',
-          status: result.status || 'success',
-          person: result.card,
-          code: result.card.uniqueCode || '',
-          similarityPercent: similarity > 0 ? similarity : 100,
-        });
+        const finalSim = similarity > 0 ? similarity : 100;
+        await finalizeFaceMatchScan(result.card, finalSim);
         return;
       }
 
       // সার্ভারে না মিললে ফোনের লোকাল ব্যাকআপ ভেক্টরে মিল আছে কি না যাচাই করা
       const localCheck = await searchFaceLocally(extracted.vector);
       if (localCheck.match && localCheck.card) {
-        setScanResult({
-          mode: 'face',
-          status: 'success',
-          person: localCheck.card,
-          code: localCheck.card.uniqueCode || '',
-          similarityPercent: localCheck.similarity,
-          customMessage: 'লোকাল ব্যাকআপ ভেক্টরের সাথে মুখ মিলেছে (সার্ভারে ভেক্টর সিঙ্ক করুন)।',
-        });
+        await finalizeFaceMatchScan(localCheck.card, localCheck.similarity);
         return;
       }
 
@@ -369,7 +496,6 @@ export default function QRScannerScreen({ onBack }) {
         return;
       }
 
-      // লোকাল স্টোরেজেও ওই কার্ডের ভেক্টর আপডেট করে রাখা
       try {
         const rawLocal = await AsyncStorage.getItem(STORAGE_KEY);
         const list = rawLocal ? JSON.parse(rawLocal) : [];
@@ -420,7 +546,6 @@ export default function QRScannerScreen({ onBack }) {
           setCropJob({ uri: photo.uri, w: size.w, h: size.h });
           return;
         } catch (_) {
-          // মাপ বের করতে না পারলে সরাসরি মূল ছবি দিয়েই ভেরিফাই করা হবে
           await verifyFaceImageUri(photo.uri);
           return;
         }
@@ -549,10 +674,7 @@ export default function QRScannerScreen({ onBack }) {
     if (scanResult.status === 'success') {
       resultTitle = `নিবন্ধিত ব্যক্তি${matchBadge}`;
       resultMessage =
-        scanResult.customMessage ||
-        (scanResult.mode === 'face'
-          ? 'AI মুখের ভেক্টর যাচাই সফল হয়েছে।'
-          : 'প্রথমবার স্ক্যান সফল হয়েছে।');
+        scanResult.customMessage || 'প্রথমবার স্ক্যান সফল হয়েছে।';
     } else if (scanResult.status === 'duplicate') {
       resultTitle = `কার্ড আগেই স্ক্যান করা হয়েছে${matchBadge}`;
       resultMessage =
@@ -621,15 +743,18 @@ export default function QRScannerScreen({ onBack }) {
             />
           )}
 
+          {/* ছবি স্ক্যান করার ক্যামেরায় ক্যামেরা ঘুরানোর জন্য শুধুমাত্র একটি রোটেশন আইকন (কোনো লেখা ছাড়া) */}
           {scanMode === 'face' && !selectedImage && !scanResult && (
             <TouchableOpacity
               style={styles.flipCameraBtn}
-              onPress={() => setCameraFacing((prev) => (prev === 'back' ? 'front' : 'back'))}
+              onPress={toggleCameraFacing}
               disabled={isFaceProcessing}
+              activeOpacity={0.75}
+              accessibilityLabel="ক্যামেরা ঘুরান"
             >
-              <Text style={styles.flipCameraText}>
-                {cameraFacing === 'back' ? '🔄 সামনের ক্যামেরা' : '🔄 পিছনের ক্যামেরা'}
-              </Text>
+              <Animated.View style={{ transform: [{ rotate: spin }] }}>
+                <RotateIcon size={22} color="#fff" />
+              </Animated.View>
             </TouchableOpacity>
           )}
 
@@ -866,14 +991,15 @@ const styles = StyleSheet.create({
     top: 10,
     right: 10,
     zIndex: 10,
-    backgroundColor: 'rgba(0,0,0,0.65)',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 6,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: 'rgba(0,0,0,0.6)',
+    justifyContent: 'center',
+    alignItems: 'center',
     borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.4)',
+    borderColor: 'rgba(255,255,255,0.45)',
   },
-  flipCameraText: { color: '#fff', fontSize: 12, fontWeight: 'bold' },
   overlayBox: {
     flex: 1,
     width: '100%',
