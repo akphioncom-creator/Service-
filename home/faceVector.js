@@ -1,11 +1,20 @@
-// এডিট/ক্রপ করা ছবির আসল RGB পিক্সেল ডিকোড করে ১২৮-মাত্রার মুখের ভেক্টর তৈরি করার মডিউল
-// কোনো বাড়তি নেটিভ প্যাকেজ ছাড়াই বিশুদ্ধ JavaScript-এ JPEG পিক্সেল ডিকোড করে ভেক্টর বের করা হয়
+// অন-ডিভাইস AI ফেস ডিটেকশন (ML Kit) + MobileFaceNet (TFLite) ভেক্টর ইঞ্জিন
+// ছবি থেকে শুধু মুখ শনাক্ত করে 112x112 সাইজে কেটে ১২৮-মাত্রার বায়োমেট্রিক ভেক্টর তৈরি করে
+
+import { Image } from 'react-native';
+import FaceDetection from '@react-native-ml-kit/face-detection';
+import * as ImageManipulator from 'expo-image-manipulator';
+import { loadTensorflowModel } from 'react-native-fast-tflite';
 
 const VECTOR_DIM = 128;
+const MODEL_INPUT_SIZE = 112;
+
+let cachedTfliteModel = null;
+let modelLoadPromise = null;
 let customModelExtractor = null;
 
 /**
- * প্রজেক্টে কাস্টম অন-ডিভাইস TFLite / MLKit মডেল লোড করা থাকলে এখান থেকে রেজিস্টার করা যাবে।
+ * চাইলে বাইরে থেকে কাস্টম ভেক্টর রানার রেজিস্টার করা যাবে
  */
 export function registerFaceModelExtractor(extractorFn) {
   customModelExtractor = typeof extractorFn === 'function' ? extractorFn : null;
@@ -33,7 +42,35 @@ export function normalizeVector(raw) {
   return resized.map((v) => Number((v / norm).toFixed(6)));
 }
 
-// ছবির URI থেকে বাইনারি বাইট পড়া
+// MobileFaceNet (.tflite) মডেলটি মেমোরিতে লোড করে ক্যাশ রাখা
+async function getMobileFaceNetModel() {
+  if (cachedTfliteModel) return cachedTfliteModel;
+  if (!modelLoadPromise) {
+    modelLoadPromise = loadTensorflowModel(require('../assets/models/mobilefacenet.tflite'))
+      .then((model) => {
+        cachedTfliteModel = model;
+        return model;
+      })
+      .catch((err) => {
+        modelLoadPromise = null;
+        throw err;
+      });
+  }
+  return modelLoadPromise;
+}
+
+// ছবির আসল পিক্সেল মাপ (width, height) জানা
+function getImageDimensions(uri) {
+  return new Promise((resolve, reject) => {
+    Image.getSize(
+      uri,
+      (width, height) => resolve({ width, height }),
+      (err) => reject(err)
+    );
+  });
+}
+
+// 112x112 ক্রপ করা ছবির URI থেকে বাইনারি বাইট অ্যারে পড়া
 async function readImageBytes(imageUri) {
   const response = await fetch(imageUri);
   const blob = await response.blob();
@@ -86,7 +123,7 @@ async function readImageBytes(imageUri) {
   });
 }
 
-// ---------- বিশুদ্ধ JavaScript JPEG পিক্সেল ডিকোডার ----------
+// ---------- 112x112 Baseline JPEG ডিকোডার (RGB পিক্সেল টেনসর তৈরির জন্য) ----------
 
 const DCT_ZIGZAG = new Uint8Array([
    0,  1,  8, 16,  9,  2,  3, 10,
@@ -113,7 +150,6 @@ const IDCT_COS = (() => {
 function buildHuffmanTable(codeLengths, values) {
   let k = 0;
   const code = [];
-  let si = 1;
   let p = 0;
   for (let i = 1; i <= 16; i += 1) {
     for (let j = 1; j <= codeLengths[i]; j += 1) {
@@ -122,7 +158,6 @@ function buildHuffmanTable(codeLengths, values) {
       k += 1;
     }
     k <<= 1;
-    si += 1;
   }
 
   const maxCode = new Int32Array(18).fill(-1);
@@ -172,7 +207,6 @@ function idct8x8(zzBlock, quantTable, outBlock) {
   }
 }
 
-// Baseline JPEG বাইট থেকে আসল RGB পিক্সেল অ্যারে বের করা
 function decodeBaselineJpeg(bytes) {
   if (!bytes || bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
     return null;
@@ -203,16 +237,14 @@ function decodeBaselineJpeg(bytes) {
     const marker = bytes[offset];
     offset += 1;
 
-    if (marker === 0xd9) break; // EOI
+    if (marker === 0xd9) break;
     if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
 
     if (marker === 0xdb) {
-      // DQT
       const len = readUint16();
       const end = offset + len - 2;
       while (offset < end) {
-        const info = bytes[offset];
-        offset += 1;
+        const info = bytes[offset++];
         const precision = info >> 4;
         const id = info & 0x0f;
         const qt = new Int32Array(64);
@@ -222,7 +254,6 @@ function decodeBaselineJpeg(bytes) {
         quantTables[id] = qt;
       }
     } else if (marker === 0xc0 || marker === 0xc1) {
-      // SOF0 / SOF1
       const len = readUint16();
       const precision = bytes[offset++];
       const height = readUint16();
@@ -243,7 +274,6 @@ function decodeBaselineJpeg(bytes) {
       }
       frame = { precision, width, height, components, maxH, maxV };
     } else if (marker === 0xc4) {
-      // DHT
       const len = readUint16();
       const end = offset + len - 2;
       while (offset < end) {
@@ -263,11 +293,9 @@ function decodeBaselineJpeg(bytes) {
         else huffAC[th] = table;
       }
     } else if (marker === 0xdd) {
-      // DRI
       readUint16();
       restartInterval = readUint16();
     } else if (marker === 0xda) {
-      // SOS (Scan Data)
       const len = readUint16();
       const ns = bytes[offset++];
       const scanComponents = [];
@@ -279,7 +307,7 @@ function decodeBaselineJpeg(bytes) {
         const comp = frame.components.find((c) => c.id === cs);
         scanComponents.push({ comp, td, ta, pred: 0 });
       }
-      offset += 3; // Ss, Se, AhAl
+      offset += 3;
 
       if (!frame || !frame.width || !frame.height) return null;
 
@@ -427,6 +455,7 @@ function decodeBaselineJpeg(bytes) {
         }
       }
 
+      const isGrayscale = scanComponents.length === 1;
       const rgb = new Uint8Array(frame.width * frame.height * 3);
       let dst = 0;
       for (let y = 0; y < frame.height; y += 1) {
@@ -434,23 +463,28 @@ function decodeBaselineJpeg(bytes) {
         for (let x = 0; x < frame.width; x += 1) {
           const idx = rowOff + x;
           const Y = planeY[idx];
-          const Cb = planeCb[idx] - 128;
-          const Cr = planeCr[idx] - 128;
+          if (isGrayscale) {
+            rgb[dst] = Y;
+            rgb[dst + 1] = Y;
+            rgb[dst + 2] = Y;
+          } else {
+            const Cb = planeCb[idx] - 128;
+            const Cr = planeCr[idx] - 128;
 
-          const r = Math.round(Y + 1.402 * Cr);
-          const g = Math.round(Y - 0.344136 * Cb - 0.714136 * Cr);
-          const b = Math.round(Y + 1.772 * Cb);
+            const r = Math.round(Y + 1.402 * Cr);
+            const g = Math.round(Y - 0.344136 * Cb - 0.714136 * Cr);
+            const b = Math.round(Y + 1.772 * Cb);
 
-          rgb[dst] = r < 0 ? 0 : r > 255 ? 255 : r;
-          rgb[dst + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
-          rgb[dst + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+            rgb[dst] = r < 0 ? 0 : r > 255 ? 255 : r;
+            rgb[dst + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+            rgb[dst + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+          }
           dst += 3;
         }
       }
 
       return { width: frame.width, height: frame.height, rgb };
     } else if (marker !== 0xc2) {
-      // অন্যান্য মার্কার (APP0-15, COM ইত্যাদি) এড়িয়ে যাওয়া
       const len = readUint16();
       offset += len - 2;
     } else {
@@ -461,103 +495,31 @@ function decodeBaselineJpeg(bytes) {
   return null;
 }
 
-// ডিকোড করা RGB পিক্সেল থেকে মুখের কেন্দ্রীয় অংশের ১২৮-মাত্রার ভেক্টর তৈরি
-function buildVisualFaceDescriptor(decoded) {
+// 112x112 RGB পিক্সেল থেকে MobileFaceNet ইনপুট টেনসর [1, 112, 112, 3] তৈরি: (pixel - 127.5) / 128.0
+function buildMobileFaceNetInputTensor(decoded) {
   const { width, height, rgb } = decoded;
-  if (!width || !height || !rgb) return null;
+  const totalPixels = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE;
+  const tensor = new Float32Array(totalPixels * 3);
 
-  // ছবির কেন্দ্রীয় মুখের অংশ (x: 18%-82%, y: 12%-84%) নেওয়া, যাতে বাইরের ব্যাকগ্রাউন্ড কম প্রভাব ফেলে
-  const x0 = Math.floor(width * 0.18);
-  const x1 = Math.max(x0 + 8, Math.floor(width * 0.82));
-  const y0 = Math.floor(height * 0.12);
-  const y1 = Math.max(y0 + 8, Math.floor(height * 0.84));
-  const boxW = x1 - x0;
-  const boxH = y1 - y0;
+  for (let y = 0; y < MODEL_INPUT_SIZE; y += 1) {
+    const srcY = Math.min(height - 1, Math.floor((y * height) / MODEL_INPUT_SIZE));
+    for (let x = 0; x < MODEL_INPUT_SIZE; x += 1) {
+      const srcX = Math.min(width - 1, Math.floor((x * width) / MODEL_INPUT_SIZE));
+      const srcIdx = (srcY * width + srcX) * 3;
+      const dstIdx = (y * MODEL_INPUT_SIZE + x) * 3;
 
-  // ৮×৮ = ৬৪টি গ্রিড সেলের গড় R, G, B এবং Luminance বের করা
-  const GRID = 8;
-  const cellL = new Float32Array(GRID * GRID);
-  const cellRG = new Float32Array(GRID * GRID);
-  const cellBG = new Float32Array(GRID * GRID);
-
-  let totalL = 0;
-  for (let gy = 0; gy < GRID; gy += 1) {
-    const sy0 = y0 + Math.floor((gy * boxH) / GRID);
-    const sy1 = Math.max(sy0 + 1, y0 + Math.floor(((gy + 1) * boxH) / GRID));
-
-    for (let gx = 0; gx < GRID; gx += 1) {
-      const sx0 = x0 + Math.floor((gx * boxW) / GRID);
-      const sx1 = Math.max(sx0 + 1, x0 + Math.floor(((gx + 1) * boxW) / GRID));
-
-      let sumR = 0;
-      let sumG = 0;
-      let sumB = 0;
-      let count = 0;
-
-      for (let py = sy0; py < sy1; py += 1) {
-        const rowOff = py * width * 3;
-        for (let px = sx0; px < sx1; px += 1) {
-          const pOff = rowOff + px * 3;
-          sumR += rgb[pOff];
-          sumG += rgb[pOff + 1];
-          sumB += rgb[pOff + 2];
-          count += 1;
-        }
-      }
-
-      const avgR = count > 0 ? sumR / count : 0;
-      const avgG = count > 0 ? sumG / count : 0;
-      const avgB = count > 0 ? sumB / count : 0;
-      const lum = 0.299 * avgR + 0.587 * avgG + 0.114 * avgB;
-
-      const idx = gy * GRID + gx;
-      cellL[idx] = lum;
-      cellRG[idx] = (avgR - avgG) / (lum + 20);
-      cellBG[idx] = (avgB - avgG) / (lum + 20);
-      totalL += lum;
+      tensor[dstIdx] = (rgb[srcIdx] - 127.5) / 128.0;
+      tensor[dstIdx + 1] = (rgb[srcIdx + 1] - 127.5) / 128.0;
+      tensor[dstIdx + 2] = (rgb[srcIdx + 2] - 127.5) / 128.0;
     }
   }
 
-  const meanL = totalL / (GRID * GRID);
-  let varL = 0;
-  for (let i = 0; i < GRID * GRID; i += 1) {
-    const d = cellL[i] - meanL;
-    varL += d * d;
-  }
-  const stdL = Math.sqrt(varL / (GRID * GRID)) + 1.0;
-
-  const features = [];
-
-  // ১) ০..৬৩ (৬৪ মাত্রা): আলোর পার্থক্য-নিরপেক্ষ মুখের উজ্জ্বলতা কাঠামো
-  for (let i = 0; i < 64; i += 1) {
-    features.push((cellL[i] - meanL) / stdL);
-  }
-
-  // ২) ৬৪..৯৫ (৩২ মাত্রা): অনুভূমিক ও উল্লম্ব কনট্রাস্ট গ্রেডিয়েন্ট (চোখ, ভ্রু, নাক, ঠোঁটের গঠন)
-  for (let gy = 0; gy < 8; gy += 2) {
-    for (let gx = 0; gx < 8; gx += 2) {
-      const c = gy * 8 + gx;
-      const right = gy * 8 + Math.min(7, gx + 1);
-      const down = Math.min(7, gy + 1) * 8 + gx;
-      features.push(((cellL[right] - cellL[c]) / stdL) * 1.2);
-      features.push(((cellL[down] - cellL[c]) / stdL) * 1.2);
-    }
-  }
-
-  // ৩) ৯৬..১২৭ (৩২ মাত্রা): ৪×৪ সাব-গ্রিডের স্কিন-টোন ও রঙের অনুপাত
-  for (let gy = 0; gy < 8; gy += 2) {
-    for (let gx = 0; gx < 8; gx += 2) {
-      const idx = gy * 8 + gx;
-      features.push(cellRG[idx] * 2.0);
-      features.push(cellBG[idx] * 2.0);
-    }
-  }
-
-  return normalizeVector(features);
+  return tensor;
 }
 
 /**
- * এডিট/ক্রপ করা ছবির URI থেকে ১২৮-মাত্রার ফেস ভেক্টর বের করে।
+ * ছবির URI থেকে অন-ডিভাইস AI মডেল (ML Kit Face Detection + MobileFaceNet TFLite) চালিয়ে
+ * ১২৮-মাত্রার বায়োমেট্রিক ফেস ভেক্টর বের করে।
  */
 export async function extractFaceVectorFromImage(imageUri) {
   if (!imageUri) {
@@ -573,32 +535,105 @@ export async function extractFaceVectorFromImage(imageUri) {
       }
     }
 
-    const bytes = await readImageBytes(imageUri);
+    // ধাপ ১: ML Kit দিয়ে ছবিতে মুখ শনাক্ত করা
+    const faces = await FaceDetection.detect(imageUri, {
+      performanceMode: 'accurate',
+      landmarkMode: 'none',
+      contourMode: 'none',
+      classificationMode: 'none',
+      minFaceSize: 0.15,
+    });
+
+    if (!Array.isArray(faces) || faces.length === 0) {
+      return {
+        ok: false,
+        reason: 'NO_FACE',
+        message: 'ছবিতে কোনো মুখ শনাক্ত করা যায়নি। মুখ সোজা রেখে স্পষ্ট ছবি তুলুন।',
+      };
+    }
+
+    if (faces.length > 1) {
+      return {
+        ok: false,
+        reason: 'MULTIPLE_FACES',
+        message: 'ছবিতে একাধিক মুখ পাওয়া গেছে। ফ্রেমে শুধু একজনের মুখ রাখুন।',
+      };
+    }
+
+    const faceFrame = faces[0].frame;
+    if (!faceFrame || faceFrame.width <= 0 || faceFrame.height <= 0) {
+      return {
+        ok: false,
+        reason: 'INVALID_FACE_BOX',
+        message: 'মুখের মাপ সঠিকভাবে পাওয়া যায়নি। আবার চেষ্টা করুন।',
+      };
+    }
+
+    // ধাপ ২: ছবির আসল মাপ নিয়ে মুখের অংশটুকু সামান্য মার্জিনসহ কেটে 112x112 করা
+    const { width: imgW, height: imgH } = await getImageDimensions(imageUri);
+    const padX = faceFrame.width * 0.12;
+    const padY = faceFrame.height * 0.12;
+
+    const originX = Math.max(0, Math.floor(faceFrame.left - padX));
+    const originY = Math.max(0, Math.floor(faceFrame.top - padY));
+    const right = Math.min(imgW, Math.ceil(faceFrame.left + faceFrame.width + padX));
+    const bottom = Math.min(imgH, Math.ceil(faceFrame.top + faceFrame.height + padY));
+
+    const cropWidth = Math.max(16, right - originX);
+    const cropHeight = Math.max(16, bottom - originY);
+
+    const croppedFace = await ImageManipulator.manipulateAsync(
+      imageUri,
+      [
+        { crop: { originX, originY, width: cropWidth, height: cropHeight } },
+        { resize: { width: MODEL_INPUT_SIZE, height: MODEL_INPUT_SIZE } },
+      ],
+      { compress: 1, format: ImageManipulator.SaveFormat.JPEG }
+    );
+
+    // ধাপ ৩: 112x112 ক্রপ করা মুখের পিক্সেল থেকে Float32 টেনসর তৈরি
+    const bytes = await readImageBytes(croppedFace.uri);
     const decoded = decodeBaselineJpeg(bytes);
     if (!decoded) {
       return {
         ok: false,
-        reason: 'UNSUPPORTED_FORMAT',
-        message: 'ছবিটি ডিকোড করা যায়নি। অনুগ্রহ করে JPG ছবি ব্যবহার করুন।',
+        reason: 'DECODE_ERROR',
+        message: 'মুখের পিক্সেল ডেটা প্রক্রিয়াকরণ করা যায়নি।',
       };
     }
 
-    const descriptor = buildVisualFaceDescriptor(decoded);
-    if (descriptor && descriptor.length === VECTOR_DIM) {
-      return { ok: true, vector: descriptor };
+    const inputTensor = buildMobileFaceNetInputTensor(decoded);
+
+    // ধাপ ৪: MobileFaceNet TFLite মডেল চালিয়ে ১২৮-মাত্রার বায়োমেট্রিক ভেক্টর বের করা
+    const model = await getMobileFaceNetModel();
+    const outputs = await model.run([inputTensor]);
+
+    if (!outputs || !outputs[0] || outputs[0].length === 0) {
+      return {
+        ok: false,
+        reason: 'INFERENCE_EMPTY',
+        message: 'AI মডেল থেকে ভেক্টর পাওয়া যায়নি।',
+      };
     }
 
-    return {
-      ok: false,
-      reason: 'EXTRACT_FAILED',
-      message: 'ছবি থেকে ভেক্টর তৈরি করা যায়নি।',
-    };
+    const rawEmbedding = Array.from(outputs[0]);
+    const normalized = normalizeVector(rawEmbedding);
+
+    if (!normalized) {
+      return {
+        ok: false,
+        reason: 'NORMALIZE_FAILED',
+        message: 'ভেক্টর সঠিক ফরম্যাটে তৈরি হয়নি।',
+      };
+    }
+
+    return { ok: true, vector: normalized };
   } catch (error) {
-    console.error('extractFaceVectorFromImage error:', error);
+    console.error('extractFaceVectorFromImage AI error:', error);
     return {
       ok: false,
-      reason: 'EXTRACT_ERROR',
-      message: 'মুখের ভেক্টর তৈরি করতে সমস্যা হয়েছে।',
+      reason: 'AI_ERROR',
+      message: 'AI মুখ শনাক্তকরণে সমস্যা হয়েছে (নতুন নেটিভ বিল্ড ইনস্টল করা আছে কিনা দেখুন)।',
     };
   }
     }
