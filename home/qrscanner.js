@@ -7,8 +7,6 @@ import {
   Image,
   ScrollView,
   ActivityIndicator,
-  TextInput,
-  Alert,
   Animated,
   Easing,
 } from 'react-native';
@@ -17,7 +15,7 @@ import * as ImagePicker from 'expo-image-picker';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { captureRef } from 'react-native-view-shot';
 // কার্ড সার্ভারে যাচাই হয়
-import { scanCardOnServer, searchFaceOnServer, saveFaceVectorByNidOrCode } from './serverApi';
+import { scanCardOnServer, searchFaceOnServer } from './serverApi';
 // অন-ডিভাইস AI ফেস ভেক্টর বের করার মডিউল
 import { extractFaceVectorFromImage } from './faceVector';
 
@@ -227,10 +225,6 @@ export default function QRScannerScreen({ onBack }) {
   const [selectedImage, setSelectedImage] = useState(null);
   const [isFaceProcessing, setIsFaceProcessing] = useState(false);
 
-  const [lastExtractedVector, setLastExtractedVector] = useState(null);
-  const [bindNidInput, setBindNidInput] = useState('');
-  const [isBindingVector, setIsBindingVector] = useState(false);
-
   const [scanResult, setScanResult] = useState(null);
 
   const processingRef = useRef(false);
@@ -288,8 +282,6 @@ export default function QRScannerScreen({ onBack }) {
     setCropJob(null);
     setScanResult(null);
     setSelectedImage(null);
-    setLastExtractedVector(null);
-    setBindNidInput('');
     setCameraFacing('back');
     setScanMode(nextMode);
     setScannedData(nextMode === 'qr' ? QR_IDLE_MESSAGE : FACE_IDLE_MESSAGE);
@@ -377,7 +369,6 @@ export default function QRScannerScreen({ onBack }) {
     setIsFaceProcessing(true);
     setSelectedImage(faceImageUri);
     setScanResult(null);
-    setLastExtractedVector(null);
     setScannedData('AI দিয়ে মুখ শনাক্ত ও বায়োমেট্রিক ভেক্টর তৈরি হচ্ছে...');
 
     try {
@@ -392,7 +383,6 @@ export default function QRScannerScreen({ onBack }) {
         return;
       }
 
-      setLastExtractedVector(extracted.vector);
       const tServer = Date.now();
       console.log(
         `[QRScanner] ভেক্টর প্রস্তুত (len=${extracted.vector.length}, time=${extracted.durationMs}ms): [${extracted.vector.slice(0, 5).join(', ')}...]`
@@ -440,9 +430,9 @@ export default function QRScannerScreen({ onBack }) {
       if (effectiveSim < 50) {
         let hint = `সর্বোচ্চ মিল: ${effectiveSim}% (কমপক্ষে ৫৫% প্রয়োজন)।`;
         if (totalVectors === 0) {
-          hint = 'সার্ভারে এখনো কোনো কার্ডে AI ভেক্টর সেভ করা নেই। নিচের ঘরে এনআইডি দিয়ে সেভ করুন।';
+          hint = 'সার্ভারে এখনো কোনো কার্ডে AI ভেক্টর নিবন্ধিত নেই।';
         } else if (effectiveSim === 0) {
-          hint = `সর্বোচ্চ মিল: 0%${totalVectors !== null ? ` (সার্ভারে ভেক্টর সংখ্যা: ${totalVectors})` : ''}। কার্ডটি আগে তৈরি হয়ে থাকলে নিচের ঘরে এনআইডি দিয়ে নতুন AI ভেক্টর সেভ করুন।`;
+          hint = `সর্বোচ্চ মিল: 0%${totalVectors !== null ? ` (সার্ভারে ভেক্টর সংখ্যা: ${totalVectors})` : ''}। এই মুখের ভেক্টর সার্ভারে নিবন্ধিত নেই।`;
         }
 
         setScanResult({
@@ -468,58 +458,6 @@ export default function QRScannerScreen({ onBack }) {
       setScannedData('ত্রুটি: মুখ যাচাই করার সময় সমস্যা হয়েছে। আবার চেষ্টা করুন।');
     } finally {
       setIsFaceProcessing(false);
-    }
-  };
-
-  // আগে তৈরি করা কার্ডে নতুন AI ভেক্টর আপডেট করা
-  const handleBindVectorToExistingCard = async () => {
-    if (!lastExtractedVector) {
-      Alert.alert('সতর্কতা', 'আগে একটি স্পষ্ট মুখের ছবি তুলুন বা গ্যালারি থেকে বাছাই করুন।');
-      return;
-    }
-    const cleanNidOrCode = toEnglishDigits(bindNidInput).trim();
-    if (!cleanNidOrCode) {
-      Alert.alert('সতর্কতা', 'কার্ডের এনআইডি নম্বর অথবা ১২ ডিজিটের কার্ড কোড লিখুন।');
-      return;
-    }
-
-    setIsBindingVector(true);
-    try {
-      console.log(
-        `[QRScanner] কার্ডে ভেক্টর সেভ পাঠানো হচ্ছে: nidOrCode=${cleanNidOrCode}, vecLen=${lastExtractedVector.length}`
-      );
-      const saveRes = await saveFaceVectorByNidOrCode(cleanNidOrCode, lastExtractedVector);
-      console.log('[QRScanner] saveFaceVectorByNidOrCode রেসপন্স:', JSON.stringify(saveRes));
-
-      if (!saveRes.ok) {
-        Alert.alert('সেভ হয়নি', saveRes.message);
-        return;
-      }
-
-      try {
-        const rawLocal = await AsyncStorage.getItem(STORAGE_KEY);
-        const list = rawLocal ? JSON.parse(rawLocal) : [];
-        if (Array.isArray(list)) {
-          const updated = list.map((item) => {
-            if (!item) return item;
-            const sameNid = toEnglishDigits(item.nid).trim() === cleanNidOrCode;
-            const sameCode = toEnglishDigits(item.uniqueCode).trim() === cleanNidOrCode;
-            if (sameNid || sameCode) {
-              return { ...item, faceVector: lastExtractedVector, hasFace: true };
-            }
-            return item;
-          });
-          await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
-        }
-      } catch (_) {}
-
-      Alert.alert('সফল', `${saveRes.card.name}-এর কার্ডে AI মুখের ভেক্টর সেভ হয়েছে!`);
-      setBindNidInput('');
-      if (selectedImage) {
-        await verifyFaceImageUri(selectedImage);
-      }
-    } finally {
-      setIsBindingVector(false);
     }
   };
 
@@ -586,8 +524,6 @@ export default function QRScannerScreen({ onBack }) {
     setCropJob(null);
     setScanResult(null);
     setSelectedImage(null);
-    setLastExtractedVector(null);
-    setBindNidInput('');
     setScannedData(scanMode === 'qr' ? QR_IDLE_MESSAGE : FACE_IDLE_MESSAGE);
   };
 
@@ -657,11 +593,6 @@ export default function QRScannerScreen({ onBack }) {
 
   const isSuccess = scanResult && scanResult.status === 'success';
   const resultPerson = scanResult && scanResult.person;
-  const showBindCardBox =
-    scanMode === 'face' &&
-    scanResult &&
-    (scanResult.status === 'notfound' || scanResult.status === 'low_confidence') &&
-    Boolean(lastExtractedVector);
 
   let resultTitle = '';
   let resultMessage = '';
@@ -829,34 +760,6 @@ export default function QRScannerScreen({ onBack }) {
               <ActivityIndicator size="small" color="#1A365D" style={{ marginRight: 8 }} />
             )}
             <Text style={styles.resultText}>{scannedData}</Text>
-          </View>
-        )}
-
-        {/* আগে তৈরি করা কার্ডে AI ভেক্টর সেভ করার বক্স */}
-        {showBindCardBox && (
-          <View style={styles.bindBox}>
-            <Text style={styles.bindTitle}>আগে তৈরি করা কার্ডে এই AI মুখের ভেক্টর সেভ করুন:</Text>
-            <View style={styles.bindRow}>
-              <TextInput
-                style={styles.bindInput}
-                placeholder="এনআইডি নম্বর বা কার্ড কোড..."
-                placeholderTextColor="#888"
-                keyboardType="numeric"
-                value={bindNidInput}
-                onChangeText={setBindNidInput}
-              />
-              <TouchableOpacity
-                style={[styles.bindBtn, isBindingVector && { opacity: 0.6 }]}
-                onPress={handleBindVectorToExistingCard}
-                disabled={isBindingVector}
-              >
-                {isBindingVector ? (
-                  <ActivityIndicator size="small" color="#fff" />
-                ) : (
-                  <Text style={styles.bindBtnText}>সেভ করুন</Text>
-                )}
-              </TouchableOpacity>
-            </View>
           </View>
         )}
 
@@ -1058,39 +961,6 @@ const styles = StyleSheet.create({
   personName: { fontSize: 14, fontWeight: 'bold', color: '#333' },
   personDetail: { fontSize: 12, color: '#666', marginTop: 1 },
   personCode: { fontSize: 11, color: '#1A365D', marginTop: 3, fontWeight: 'bold', letterSpacing: 0.5 },
-
-  bindBox: {
-    width: '100%',
-    backgroundColor: '#fff',
-    borderWidth: 1,
-    borderColor: '#cbd5e1',
-    borderRadius: 10,
-    padding: 10,
-    marginBottom: 10,
-  },
-  bindTitle: { fontSize: 12, fontWeight: 'bold', color: '#1A365D', marginBottom: 6 },
-  bindRow: { flexDirection: 'row', alignItems: 'center' },
-  bindInput: {
-    flex: 1,
-    height: 40,
-    borderWidth: 1,
-    borderColor: '#cbd5e1',
-    borderRadius: 6,
-    paddingHorizontal: 10,
-    backgroundColor: '#f8fafc',
-    color: '#000',
-    fontSize: 14,
-    marginRight: 8,
-  },
-  bindBtn: {
-    height: 40,
-    backgroundColor: '#1A365D',
-    paddingHorizontal: 14,
-    borderRadius: 6,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  bindBtnText: { color: '#fff', fontSize: 13, fontWeight: 'bold' },
 
   captureFaceBtn: {
     backgroundColor: '#28a745',
