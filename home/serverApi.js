@@ -6,6 +6,14 @@ const TOKEN_KEY = 'server_auth_token';
 const TIMEOUT_MS = 50000; // রেন্ডার সার্ভারের কোল্ড স্টার্ট বা স্লো নেটওয়ার্কের কথা মাথায় রেখে সময় বাড়িয়ে ৫০ সেকেন্ড করা হয়েছে
 const NETWORK_ERROR_MESSAGE = 'সার্ভারের সাথে যোগাযোগ করা যায়নি। ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।';
 
+// ভেক্টর অ্যারে যাচাই ও পরিষ্কার সংখ্যায় রূপান্তর
+function sanitizeFaceVector(vector) {
+  if (!Array.isArray(vector) || vector.length === 0) return null;
+  const cleaned = vector.map((v) => Number(v));
+  if (cleaned.some((n) => !Number.isFinite(n))) return null;
+  return cleaned;
+}
+
 // সময়সীমা দিয়ে fetch: নেট খুব ধীর হলে বা সার্ভার জাগতে সময় নিলে যেন হঠাৎ ঝুলে না যায়
 async function fetchWithTimeout(url, options = {}) {
   const controller = new AbortController();
@@ -134,10 +142,10 @@ async function authedFetch(url, options = {}) {
 }
 
 // নিবন্ধনের তথ্য ও এডিট করা ছবির ভেক্টর সার্ভারে পাঠানো — শুধু লেখা ও ভেক্টর (JSON); মূল ছবি ফোনে থাকে
-// সফল হলে: { ok: true, card }   ব্যর্থ হলে: { ok: false, message, status?, uniqueCode? }
+// সফল হলে: { ok: true, card, vectorSaved }   ব্যর্থ হলে: { ok: false, message, status?, uniqueCode? }
 export async function sendRegistrationToServer(item) {
   try {
-    const validVector = Array.isArray(item.faceVector) && item.faceVector.length > 0 ? item.faceVector : null;
+    const validVector = sanitizeFaceVector(item.faceVector);
 
     const payload = {
       clientId: item.id, // একই তথ্য দুইবার গেলেও সার্ভারে ডুপ্লিকেট কার্ড হবে না
@@ -161,6 +169,7 @@ export async function sendRegistrationToServer(item) {
       upazila: item.upazila,
       district: item.district,
       faceVector: validVector,
+      hasFace: Boolean(validVector),
       createdAt: item.createdAt, // কার্ড খোলার (নিবন্ধনের) তারিখ ও সময়
     };
 
@@ -172,14 +181,35 @@ export async function sendRegistrationToServer(item) {
     const json = await res.json().catch(() => ({}));
 
     if (res.ok && json.card) {
-      // ভেক্টর পাঠানো হয়ে থাকলে সার্ভারে সেভ নিশ্চিত করা (যদি কোনো কারণে বাদ পড়ে তবে আলাদা রুটে সেভ করবে)
-      if (validVector && !json.card.hasFace && json.card.uniqueCode) {
-        const vecRes = await saveFaceVectorOnServer(json.card.uniqueCode, validVector);
-        if (vecRes.ok && vecRes.card) {
-          return { ok: true, card: vecRes.card, duplicate: Boolean(json.duplicate) };
+      let cardObj = {
+        ...json.card,
+        hasFace: Boolean(json.card.hasFace || json.card.has_face || validVector),
+      };
+      let vectorSaved = Boolean(json.card.hasFace || json.card.has_face);
+
+      // ভেক্টর থাকলে আলাদা ডেডিকেটেড এন্ডপয়েন্টেও পাঠানো হয় যাতে সার্ভার ডাটাবেজে ভেক্টর কলামটি নিশ্চিতভাবে সেভ হয়
+      if (validVector && cardObj.uniqueCode) {
+        const vecRes = await saveFaceVectorOnServer(cardObj.uniqueCode, validVector);
+        if (vecRes.ok) {
+          vectorSaved = true;
+          cardObj = {
+            ...cardObj,
+            ...(vecRes.card || {}),
+            hasFace: true,
+          };
+        } else {
+          console.warn(
+            `[serverApi] কার্ড তৈরি হয়েছে (${cardObj.uniqueCode}), কিন্তু ভেক্টর সেভ হয়নি: ${vecRes.message}`
+          );
         }
       }
-      return { ok: true, card: json.card, duplicate: Boolean(json.duplicate) };
+
+      return {
+        ok: true,
+        card: cardObj,
+        vectorSaved,
+        duplicate: Boolean(json.duplicate),
+      };
     }
 
     let message = json.error || 'সার্ভারে তথ্য সংরক্ষণ করা যায়নি।';
@@ -193,22 +223,60 @@ export async function sendRegistrationToServer(item) {
   }
 }
 
-// নির্দিষ্ট কার্ডের এডিট করা ছবির ভেক্টর সার্ভারে স্থায়ীভাবে সেভ বা আপডেট করা
+// নির্দিষ্ট কার্ডের এডিট করা ছবির ভেক্টর সার্ভারে স্থায়ীভাবে সেভ বা আপডেট করা (সম্ভাব্য রুট ও মেথড ফলব্যাকসহ)
 export async function saveFaceVectorOnServer(uniqueCode, faceVector) {
   try {
-    if (!uniqueCode || !Array.isArray(faceVector) || faceVector.length === 0) {
-      return { ok: false, status: 400, message: 'ভেক্টর সঠিক নয়।' };
+    const cleanCode = String(uniqueCode || '').trim();
+    const validVector = sanitizeFaceVector(faceVector);
+
+    if (!cleanCode || !validVector) {
+      return { ok: false, status: 400, message: 'কার্ড কোড বা ভেক্টর সঠিক নয়।' };
     }
-    const res = await authedFetch(`${API.card(uniqueCode)}/face-vector`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ faceVector }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (res.ok) {
-      return { ok: true, card: json.card || null };
+
+    const baseCardUrl = API.card(cleanCode);
+    const candidates = [
+      { url: `${baseCardUrl}/face-vector`, method: 'PUT' },
+      { url: `${baseCardUrl}/face-vector`, method: 'POST' },
+      { url: `${baseCardUrl}/face`, method: 'PUT' },
+      { url: `${baseCardUrl}/face`, method: 'POST' },
+    ];
+
+    let lastFail = { ok: false, status: 404, message: 'ভেক্টর সংরক্ষণ করা যায়নি।' };
+
+    for (let i = 0; i < candidates.length; i += 1) {
+      const ep = candidates[i];
+      const res = await authedFetch(ep.url, {
+        method: ep.method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          uniqueCode: cleanCode,
+          faceVector: validVector,
+          vector: validVector,
+        }),
+      });
+
+      const json = await res.json().catch(() => ({}));
+
+      if (res.ok) {
+        return {
+          ok: true,
+          card: json.card || { uniqueCode: cleanCode, hasFace: true },
+        };
+      }
+
+      lastFail = {
+        ok: false,
+        status: res.status,
+        message: json.error || json.message || `ভেক্টর সংরক্ষণ ব্যর্থ (${res.status})।`,
+      };
+
+      // রুট বা মেথড না মিললে পরবর্তী সম্ভাব্য এন্ডপয়েন্ট চেষ্টা করবে; অন্য এররে লুপ ভাঙবে
+      if (res.status !== 404 && res.status !== 405) {
+        break;
+      }
     }
-    return { ok: false, status: res.status, message: json.error || json.message || 'ভেক্টর সংরক্ষণ করা যায়নি।' };
+
+    return lastFail;
   } catch (error) {
     console.error('saveFaceVectorOnServer error:', error);
     return { ok: false, status: 0, message: NETWORK_ERROR_MESSAGE };
@@ -219,17 +287,18 @@ export async function saveFaceVectorOnServer(uniqueCode, faceVector) {
 export async function saveFaceVectorByNidOrCode(nidOrCode, faceVector) {
   try {
     const cleanKey = String(nidOrCode || '').trim();
+    const validVector = sanitizeFaceVector(faceVector);
     if (!cleanKey) {
       return { ok: false, status: 400, message: 'এনআইডি নম্বর অথবা কার্ড কোড লিখুন।' };
     }
-    if (!Array.isArray(faceVector) || faceVector.length === 0) {
+    if (!validVector) {
       return { ok: false, status: 400, message: 'ভেক্টর সঠিক নয়।' };
     }
 
     const res = await authedFetch(`${API.cards()}/face-bind`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ nidOrCode: cleanKey, faceVector }),
+      body: JSON.stringify({ nidOrCode: cleanKey, faceVector: validVector }),
     });
     const json = await res.json().catch(() => ({}));
     if (res.ok && json.ok !== false) {
@@ -329,10 +398,11 @@ export async function scanCardOnServer(code) {
 // ফেস ভেক্টর দিয়ে সার্ভারে কার্ড খোঁজা ও স্ক্যান চিহ্ন বসানো
 export async function searchFaceOnServer(faceVector) {
   try {
+    const validVector = sanitizeFaceVector(faceVector);
     const res = await authedFetch(`${API.cards()}/face-search`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ faceVector }),
+      body: JSON.stringify({ faceVector: validVector || faceVector }),
     });
     const json = await res.json().catch(() => ({}));
     if (res.ok) {
