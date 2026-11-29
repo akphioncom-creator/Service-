@@ -13,6 +13,15 @@
   <uses-permission android:name="android.permission.USE_BIOMETRIC"/>
   <uses-permission android:name="android.permission.USE_FINGERPRINT"/>
 
+  <!-- ল্যাপটপ ও ডেস্কটপ মোডে চলার জন্য হার্ডওয়্যার বাধ্যবাধকতা শিথিল করা হলো -->
+  <uses-feature android:name="android.hardware.type.pc" android:required="false"/>
+  <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
+  <uses-feature android:name="android.hardware.faketouch" android:required="false"/>
+  <uses-feature android:name="android.hardware.fingerprint" android:required="false"/>
+  <uses-feature android:name="android.hardware.biometrics" android:required="false"/>
+  <uses-feature android:name="android.hardware.camera" android:required="false"/>
+  <uses-feature android:name="android.hardware.camera.autofocus" android:required="false"/>
+
   <queries>
     <intent>
       <action android:name="android.intent.action.VIEW"/>
@@ -29,6 +38,7 @@
       android:allowBackup="true" 
       android:theme="@style/AppTheme" 
       android:supportsRtl="true" 
+      android:resizeableActivity="true"
       android:enableOnBackInvokedCallback="false">
 
     <meta-data android:name="expo.modules.updates.ENABLED" android:value="false"/>
@@ -38,12 +48,13 @@
 
     <activity 
         android:name=".MainActivity" 
-        android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|uiMode|smallestScreenSize|assetsPaths" 
+        android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|uiMode|smallestScreenSize|assetsPaths" 
         android:launchMode="singleTask" 
         android:windowSoftInputMode="adjustResize" 
         android:theme="@style/Theme.App.SplashScreen" 
         android:exported="true" 
-        android:screenOrientation="portrait">
+        android:resizeableActivity="true"
+        android:screenOrientation="unspecified">
 
       <intent-filter>
         <action android:name="android.intent.action.MAIN"/>
