@@ -28,7 +28,7 @@ import {
 } from './serverApi';
 
 // ব্যক্তির তথ্য ও স্ক্যানের চিহ্ন (লাল/সবুজ) সার্ভার ও লোকাল স্টোরেজে সংরক্ষিত থাকে
-// প্রতিটি কার্ডের সাথে faceVector ব্যাকআপ ফাইলে ও ডাটাবেজে সংরক্ষিত থাকে, কিন্তু লিস্টে দেখানো হয় না
+// প্রতিটি কার্ডের ১২৮-মাত্রার faceVector ব্যাকআপ ও যাচাইয়ের জন্য সংরক্ষিত থাকে, তবে লিস্টে সংখ্যাগুলো না দেখিয়ে শুধু Face AI স্ট্যাটাস ব্যাজ দেখানো হয়
 const PAGE_SIZE = 30;
 const EXPORT_FETCH_LIMIT = 100;
 const STORAGE_KEY = 'smart_cards_data';
@@ -48,7 +48,7 @@ function getLegacyFileSystem() {
 // যেকোনো মানকে নিরাপদে স্ট্রিং-এ রূপান্তর (খালি/undefined হলে ক্র্যাশ এড়াতে)
 const safeText = (value) => (value === undefined || value === null ? '' : String(value));
 
-// কার্ড থেকে নিরাপদে faceVector অ্যারে বের করা (লিস্টে না দেখালেও ব্যাকআপ/রিস্টোরের জন্য)
+// কার্ড থেকে নিরাপদে faceVector অ্যারে বের করা (লিস্টে সংখ্যা না দেখালেও ব্যাকআপ/রিস্টোর ও সিঙ্কের জন্য)
 const extractFaceVector = (raw) => {
   if (!raw || typeof raw !== 'object') return null;
   const candidate =
@@ -191,6 +191,7 @@ export default function PersonListScreen({ onBack }) {
 
   const mountedRef = useRef(true);
   const requestIdRef = useRef(0); // দ্রুত সার্চ করলে পুরনো উত্তর যেন নতুনটাকে ঢেকে না দেয়
+  const syncedVectorCodesRef = useRef(new Set()); // একই সেশনে একই কার্ডের ভেক্টর বারবার সিঙ্ক ঠেকাতে
 
   useEffect(() => {
     mountedRef.current = true;
@@ -199,38 +200,115 @@ export default function PersonListScreen({ onBack }) {
     };
   }, []);
 
-  // সার্ভার থেকে একটি পাতা আনা। mode: 'initial' (নতুন করে) | 'more' (আরও) | 'refresh' (টেনে রিফ্রেশ)
-  const loadPage = useCallback(async (pageNum, query, mode) => {
-    const reqId = ++requestIdRef.current;
-    if (mode === 'more') setLoadingMore(true);
-    else if (mode === 'refresh') setRefreshing(true);
-    else setLoading(true);
-    setError('');
+  // সার্ভার থেকে আসা কার্ডগুলোর সাথে ফোনের লোকাল ভেক্টর মিলিয়ে দেখা এবং সার্ভারে ভেক্টর না থাকলে স্বয়ংক্রিয়ভাবে আপলোড করা
+  const enrichAndSyncLocalVectors = useCallback(async (serverRows) => {
+    if (!Array.isArray(serverRows) || serverRows.length === 0) return serverRows;
 
-    const result = await fetchCardsFromServer({ page: pageNum, limit: PAGE_SIZE, q: query });
-    if (!mountedRef.current || reqId !== requestIdRef.current) return;
+    const localVecByCode = new Map();
+    const localVecByNid = new Map();
 
-    if (result.ok) {
-      const tk = await getAuthToken().catch(() => null);
-      if (!mountedRef.current || reqId !== requestIdRef.current) return;
+    try {
+      const rawLocal = await AsyncStorage.getItem(STORAGE_KEY);
+      const parsedLocal = rawLocal ? JSON.parse(rawLocal) : [];
+      if (Array.isArray(parsedLocal)) {
+        parsedLocal.forEach((loc) => {
+          const vec = extractFaceVector(loc);
+          if (vec) {
+            const c = safeText(loc.uniqueCode || loc.unique_code).trim();
+            const n = safeText(loc.nid).trim();
+            if (c) localVecByCode.set(c, vec);
+            if (n) localVecByNid.set(n, vec);
+          }
+        });
+      }
+    } catch (_) {}
 
-      if (tk) setToken(tk);
+    const pendingAutoUploads = [];
 
-      setItems((prev) =>
-        mode === 'more'
-          ? [...prev, ...result.items.filter((n) => !prev.some((p) => p.uniqueCode === n.uniqueCode))]
-          : result.items
-      );
-      setTotal(result.total);
-      setPage(result.page);
-    } else {
-      setError(result.message);
+    const enriched = serverRows.map((row) => {
+      const code = safeText(row.uniqueCode || row.unique_code).trim();
+      const nid = safeText(row.nid).trim();
+      const serverVec = extractFaceVector(row);
+      const serverHasFlag = Boolean(row.hasFace || row.has_face || serverVec);
+      const localVec =
+        (code && localVecByCode.get(code)) ||
+        (nid && localVecByNid.get(nid)) ||
+        null;
+
+      const resolvedVec = serverVec || localVec || null;
+      const hasFace = Boolean(serverHasFlag || resolvedVec);
+
+      // সার্ভারে ভেক্টর নেই কিন্তু ফোনের লোকাল স্টোরেজে ভেক্টর আছে -> ব্যাকগ্রাউন্ডে সার্ভারে পাঠিয়ে দেওয়া
+      if (!serverHasFlag && localVec && code && !syncedVectorCodesRef.current.has(code)) {
+        syncedVectorCodesRef.current.add(code);
+        pendingAutoUploads.push({ code, vector: localVec });
+      }
+
+      return {
+        ...row,
+        hasFace,
+        faceVector: resolvedVec,
+      };
+    });
+
+    if (pendingAutoUploads.length > 0 && typeof saveFaceVectorOnServer === 'function') {
+      (async () => {
+        for (let i = 0; i < pendingAutoUploads.length; i += 1) {
+          if (!mountedRef.current) break;
+          const job = pendingAutoUploads[i];
+          try {
+            const res = await saveFaceVectorOnServer(job.code, job.vector);
+            if (!res || !res.ok) {
+              syncedVectorCodesRef.current.delete(job.code);
+            }
+          } catch (_) {
+            syncedVectorCodesRef.current.delete(job.code);
+          }
+        }
+      })();
     }
 
-    setLoading(false);
-    setLoadingMore(false);
-    setRefreshing(false);
+    return enriched;
   }, []);
+
+  // সার্ভার থেকে একটি পাতা আনা। mode: 'initial' (নতুন করে) | 'more' (আরও) | 'refresh' (টেনে রিফ্রেশ)
+  const loadPage = useCallback(
+    async (pageNum, query, mode) => {
+      const reqId = ++requestIdRef.current;
+      if (mode === 'more') setLoadingMore(true);
+      else if (mode === 'refresh') setRefreshing(true);
+      else setLoading(true);
+      setError('');
+
+      const result = await fetchCardsFromServer({ page: pageNum, limit: PAGE_SIZE, q: query });
+      if (!mountedRef.current || reqId !== requestIdRef.current) return;
+
+      if (result.ok) {
+        const [tk, enrichedItems] = await Promise.all([
+          getAuthToken().catch(() => null),
+          enrichAndSyncLocalVectors(result.items),
+        ]);
+        if (!mountedRef.current || reqId !== requestIdRef.current) return;
+
+        if (tk) setToken(tk);
+
+        setItems((prev) =>
+          mode === 'more'
+            ? [...prev, ...enrichedItems.filter((n) => !prev.some((p) => p.uniqueCode === n.uniqueCode))]
+            : enrichedItems
+        );
+        setTotal(result.total);
+        setPage(result.page);
+      } else {
+        setError(result.message);
+      }
+
+      setLoading(false);
+      setLoadingMore(false);
+      setRefreshing(false);
+    },
+    [enrichAndSyncLocalVectors]
+  );
 
   // টাইপ থামার ০.৪ সেকেন্ড পর সার্ভারে খোঁজা হবে (প্রতিটি অক্ষরে নয়)
   useEffect(() => {
@@ -405,23 +483,30 @@ export default function PersonListScreen({ onBack }) {
     setExporting(true);
 
     try {
-      // লোকাল স্টোরেজ থেকে ভেক্টর ম্যাপ তৈরি করা (সার্ভার কোনো কারণে ভেক্টর না দিলে এখান থেকে যুক্ত হবে)
+      // লোকাল স্টোরেজ ও মেমোরিতে লোড হওয়া আইটেম থেকে ভেক্টর ম্যাপ তৈরি করা
       const localVectorByCode = new Map();
       const localVectorByNid = new Map();
-      const localFallbackRecords = [];
+      const localStoredList = [];
+
+      items.forEach((it) => {
+        const vec = extractFaceVector(it);
+        if (vec) {
+          if (it.uniqueCode) localVectorByCode.set(String(it.uniqueCode).trim(), vec);
+          if (it.nid) localVectorByNid.set(String(it.nid).trim(), vec);
+        }
+      });
 
       try {
         const rawLocal = await AsyncStorage.getItem(STORAGE_KEY);
         const parsedLocal = rawLocal ? JSON.parse(rawLocal) : [];
         if (Array.isArray(parsedLocal)) {
           parsedLocal.forEach((loc) => {
+            localStoredList.push(loc);
             const vec = extractFaceVector(loc);
             if (vec) {
-              if (loc.uniqueCode) localVectorByCode.set(String(loc.uniqueCode), vec);
-              if (loc.nid) localVectorByNid.set(String(loc.nid), vec);
+              if (loc.uniqueCode) localVectorByCode.set(String(loc.uniqueCode).trim(), vec);
+              if (loc.nid) localVectorByNid.set(String(loc.nid).trim(), vec);
             }
-            const norm = normalizePortableRecord(loc, vec);
-            if (norm) localFallbackRecords.push(norm);
           });
         }
       } catch (_) {}
@@ -448,9 +533,11 @@ export default function PersonListScreen({ onBack }) {
 
         for (let i = 0; i < batch.length; i += 1) {
           const row = batch[i];
+          const codeKey = safeText(row.uniqueCode || row.unique_code).trim();
+          const nidKey = safeText(row.nid).trim();
           const fallbackVec =
-            (row.uniqueCode && localVectorByCode.get(String(row.uniqueCode))) ||
-            (row.nid && localVectorByNid.get(String(row.nid))) ||
+            (codeKey && localVectorByCode.get(codeKey)) ||
+            (nidKey && localVectorByNid.get(nidKey)) ||
             null;
           const normalized = normalizePortableRecord(row, fallbackVec);
           if (normalized) allRecords.push(normalized);
@@ -459,6 +546,10 @@ export default function PersonListScreen({ onBack }) {
         if (batch.length < EXPORT_FETCH_LIMIT) break;
         currentPage += 1;
       }
+
+      const localFallbackRecords = localStoredList
+        .map((loc) => normalizePortableRecord(loc))
+        .filter(Boolean);
 
       const finalRecords = allRecords.length > 0 ? allRecords : localFallbackRecords;
 
@@ -487,8 +578,29 @@ export default function PersonListScreen({ onBack }) {
       const jsonString = JSON.stringify(backupPayload, null, 2);
       const saveOutcome = await saveJsonToSmartServiceFolder(fileName, jsonString);
 
-      // লোকাল স্টোরেজেও ভেক্টরসহ ব্যাকআপের কপি রাখা
-      await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(finalRecords.slice(0, 2000)));
+      // লোকাল স্টোরেজে বিদ্যমান ভেক্টর অক্ষুণ্ণ রেখে নিরাপদভাবে ব্যাকআপ মার্জ করা (কোনো ভেক্টর মুছবে না)
+      const safeMergeMap = new Map();
+      localStoredList.forEach((oldItem) => {
+        const key = safeText(oldItem.uniqueCode || oldItem.nid || oldItem.id).trim();
+        if (key) safeMergeMap.set(key, oldItem);
+      });
+      finalRecords.forEach((rec) => {
+        const key = safeText(rec.uniqueCode || rec.nid || rec.id).trim();
+        if (key) {
+          const prev = safeMergeMap.get(key) || {};
+          const keptVec = extractFaceVector(rec) || extractFaceVector(prev) || null;
+          safeMergeMap.set(key, {
+            ...prev,
+            ...rec,
+            faceVector: keptVec,
+            hasFace: Boolean(keptVec || rec.hasFace || prev.hasFace),
+          });
+        }
+      });
+      await AsyncStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify(Array.from(safeMergeMap.values()).slice(0, 2000))
+      );
 
       if (!mountedRef.current) return;
 
@@ -626,21 +738,34 @@ export default function PersonListScreen({ onBack }) {
       for (let i = 0; i < importedRecords.length; i += 1) {
         if (!mountedRef.current) break;
         const rec = importedRecords[i];
-        const pushRes = await sendRegistrationToServer(rec);
+        const key = rec.nid || rec.uniqueCode || rec.id;
+        const mergedRec = (key && mergedMap.get(key)) || rec;
+        const vectorToSync = mergedRec.faceVector || rec.faceVector || null;
+
+        const pushRes = await sendRegistrationToServer({
+          ...mergedRec,
+          faceVector: vectorToSync,
+        });
 
         if (pushRes.ok) {
           syncedCount += 1;
-          const targetCode = (pushRes.card && pushRes.card.uniqueCode) || rec.uniqueCode;
-          if (rec.faceVector && targetCode && typeof saveFaceVectorOnServer === 'function') {
-            const vecSaved = await saveFaceVectorOnServer(targetCode, rec.faceVector);
-            if (vecSaved.ok) vectorsRestoredCount += 1;
+          const targetCode = (pushRes.card && pushRes.card.uniqueCode) || mergedRec.uniqueCode;
+          if (vectorToSync && targetCode && typeof saveFaceVectorOnServer === 'function') {
+            const vecSaved = await saveFaceVectorOnServer(targetCode, vectorToSync);
+            if (vecSaved.ok) {
+              vectorsRestoredCount += 1;
+              syncedVectorCodesRef.current.add(String(targetCode));
+            }
           }
         } else if (pushRes.status === 409) {
           skippedOrDuplicateCount += 1;
-          const existingCode = pushRes.uniqueCode || rec.uniqueCode;
-          if (rec.faceVector && existingCode && typeof saveFaceVectorOnServer === 'function') {
-            const vecSaved = await saveFaceVectorOnServer(existingCode, rec.faceVector);
-            if (vecSaved.ok) vectorsRestoredCount += 1;
+          const existingCode = pushRes.uniqueCode || mergedRec.uniqueCode;
+          if (vectorToSync && existingCode && typeof saveFaceVectorOnServer === 'function') {
+            const vecSaved = await saveFaceVectorOnServer(existingCode, vectorToSync);
+            if (vecSaved.ok) {
+              vectorsRestoredCount += 1;
+              syncedVectorCodesRef.current.add(String(existingCode));
+            }
           }
         } else {
           failedCount += 1;
@@ -907,37 +1032,37 @@ export default function PersonListScreen({ onBack }) {
       </View>
 
       {showMoreFilters ? (
-      <>
-      <View style={styles.optGroup}>
-        <Text style={styles.optLabel}>পেশা</Text>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled">
-          <FilterChip label="All" active={occupationFilter === null} onPress={() => setOccupationFilter(null)} />
-          {OCCUPATION_OPTIONS.map((opt) => (
-            <FilterChip
-              key={opt}
-              label={opt}
-              active={occupationFilter === opt}
-              onPress={() => setOccupationFilter((prev) => (prev === opt ? null : opt))}
-            />
-          ))}
-        </ScrollView>
-      </View>
+        <>
+          <View style={styles.optGroup}>
+            <Text style={styles.optLabel}>পেশা</Text>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+              <FilterChip label="All" active={occupationFilter === null} onPress={() => setOccupationFilter(null)} />
+              {OCCUPATION_OPTIONS.map((opt) => (
+                <FilterChip
+                  key={opt}
+                  label={opt}
+                  active={occupationFilter === opt}
+                  onPress={() => setOccupationFilter((prev) => (prev === opt ? null : opt))}
+                />
+              ))}
+            </ScrollView>
+          </View>
 
-      <View style={styles.optGroup}>
-        <Text style={styles.optLabel}>অবস্থা</Text>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled">
-          <FilterChip label="All" active={statusFilter === null} onPress={() => setStatusFilter(null)} />
-          {SOCIAL_STATUS_OPTIONS.map((opt) => (
-            <FilterChip
-              key={opt}
-              label={opt}
-              active={statusFilter === opt}
-              onPress={() => setStatusFilter((prev) => (prev === opt ? null : opt))}
-            />
-          ))}
-        </ScrollView>
-      </View>
-      </>
+          <View style={styles.optGroup}>
+            <Text style={styles.optLabel}>অবস্থা</Text>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+              <FilterChip label="All" active={statusFilter === null} onPress={() => setStatusFilter(null)} />
+              {SOCIAL_STATUS_OPTIONS.map((opt) => (
+                <FilterChip
+                  key={opt}
+                  label={opt}
+                  active={statusFilter === opt}
+                  onPress={() => setStatusFilter((prev) => (prev === opt ? null : opt))}
+                />
+              ))}
+            </ScrollView>
+          </View>
+        </>
       ) : null}
 
       <Text style={styles.title}>All Person List ({isFiltering ? visibleItems.length : total})</Text>
@@ -965,6 +1090,9 @@ export default function PersonListScreen({ onBack }) {
         renderItem={({ item, index }) => {
           const scan = item.scannedAt ? { scannedAt: item.scannedAt } : null;
           const isScanned = !!scan;
+          const hasFaceVector = Boolean(
+            item.hasFace || item.has_face || (Array.isArray(item.faceVector) && item.faceVector.length > 0)
+          );
 
           const photoSource =
             item.photoUrl && token
@@ -1005,12 +1133,33 @@ export default function PersonListScreen({ onBack }) {
                   <Text style={styles.detailText}>কার্ড খোলার তারিখ: {formatDateTime(item.createdAt)}</Text>
                 ) : null}
 
-                {item.uniqueCode ? (
-                  <View style={styles.codeBox}>
-                    <Text style={styles.codeLabel}>QR কোড:</Text>
-                    <Text style={styles.codeText} selectable>{item.uniqueCode}</Text>
+                <View style={styles.metaBadgeRow}>
+                  {item.uniqueCode ? (
+                    <View style={styles.codeBox}>
+                      <Text style={styles.codeLabel}>QR কোড:</Text>
+                      <Text style={styles.codeText} selectable>
+                        {item.uniqueCode}
+                      </Text>
+                    </View>
+                  ) : null}
+
+                  {/* ভেক্টরের সংখ্যা না দেখিয়েই বায়োমেট্রিক ভেক্টর সক্রিয় আছে কি না তা নির্দেশ করে */}
+                  <View
+                    style={[
+                      styles.faceBadge,
+                      hasFaceVector ? styles.faceBadgeActive : styles.faceBadgeMissing,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.faceBadgeText,
+                        hasFaceVector ? styles.faceBadgeTextActive : styles.faceBadgeTextMissing,
+                      ]}
+                    >
+                      {hasFaceVector ? 'Face AI ✓' : 'Face AI নেই'}
+                    </Text>
                   </View>
-                ) : null}
+                </View>
 
                 {/* স্ক্যান স্ট্যাটাস */}
                 <Text style={[styles.statusText, isScanned ? styles.statusScanned : styles.statusNotScanned]}>
@@ -1082,9 +1231,16 @@ const styles = StyleSheet.create({
   nameText: { fontSize: 16, fontWeight: 'bold', color: '#333' },
   numberText: { fontSize: 14, color: '#666' },
   detailText: { fontSize: 13, color: '#666', marginTop: 1 },
-  codeBox: { flexDirection: 'row', alignItems: 'center', marginTop: 4, backgroundColor: '#eef4ff', paddingVertical: 3, paddingHorizontal: 8, borderRadius: 4, alignSelf: 'flex-start' },
+  metaBadgeRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', marginTop: 4, gap: 6 },
+  codeBox: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#eef4ff', paddingVertical: 3, paddingHorizontal: 8, borderRadius: 4 },
   codeLabel: { fontSize: 12, color: '#1A365D', marginRight: 6 },
   codeText: { fontSize: 13, fontWeight: 'bold', color: '#1A365D', letterSpacing: 0.5 },
+  faceBadge: { paddingVertical: 3, paddingHorizontal: 7, borderRadius: 4, borderWidth: 1 },
+  faceBadgeActive: { backgroundColor: '#e6f4ea', borderColor: '#28a745' },
+  faceBadgeMissing: { backgroundColor: '#f1f3f5', borderColor: '#adb5bd' },
+  faceBadgeText: { fontSize: 11, fontWeight: 'bold' },
+  faceBadgeTextActive: { color: '#1e7e34' },
+  faceBadgeTextMissing: { color: '#6c757d' },
   deleteBtn: { padding: 8, backgroundColor: '#ffffff', borderRadius: 6, marginLeft: 8, justifyContent: 'center', alignItems: 'center' },
   deleteIconStyle: { width: 22, height: 22, tintColor: '#dc3545' },
   centerSpinner: { marginTop: 40 },
@@ -1092,5 +1248,5 @@ const styles = StyleSheet.create({
   errorBox: { backgroundColor: '#fdecea', borderColor: '#dc3545', borderWidth: 1, borderRadius: 8, padding: 12, marginBottom: 10 },
   errorText: { color: '#a71d2a', fontSize: 14, textAlign: 'center' },
   retryBtn: { alignSelf: 'center', marginTop: 8, paddingVertical: 6, paddingHorizontal: 16, backgroundColor: '#dc3545', borderRadius: 6 },
-  retryText: { color: '#fff', fontWeight: 'bold', fontSize: 13 }
+  retryText: { color: '#fff', fontWeight: 'bold', fontSize: 13 },
 });
