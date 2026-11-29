@@ -3,31 +3,26 @@ import { StyleSheet, Text, View, TextInput, TouchableOpacity, Alert, Image, Scro
 import * as ImagePicker from 'expo-image-picker';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-// ছবি ক্রপ করে সেভ করার জন্য (card.js-এ আগে থেকেই ব্যবহার হচ্ছে, তাই নতুন কোনো প্যাকেজ লাগছে না)
 import { captureRef } from 'react-native-view-shot';
 // সার্ভারে নিবন্ধনের তথ্য ও ভেক্টর পাঠানোর ফাইল
 import { sendRegistrationToServer, checkNidOnServer, saveFaceVectorOnServer } from './serverApi';
-// এডিট/ক্রপ করা ছবি থেকে মুখের ভেক্টর বের করার মডিউল
+// অন-ডিভাইস AI ফেস ভেক্টর বের করার মডিউল
 import { extractFaceVectorFromImage } from './faceVector';
 
 const STORAGE_KEY = 'smart_cards_data';
-
-// ক্রপ করা ছবির মাপ (dp): ক্যামেরার ফ্রেমের ভেতরের অংশ এই মাপের বর্গাকার ছবি হয়ে সেভ হবে
 const CROP_DP = 480;
 
-// ক্যামেরা ঘোরানোর আইকন: লোডিং-এর মতো গোল রিং ও তীরের মাথা — কোনো প্যাকেজ ছাড়া শুধু View দিয়ে আঁকা
 function RotateIcon({ size = 30, color = '#fff' }) {
   const w = Math.max(2, Math.round(size * 0.11));
   const hs = Math.round(size * 0.4);
   const r = size / 2 - w / 2;
   const c = size / 2;
-  const theta = (315 * Math.PI) / 180; // রিংয়ের ফাঁকের বাম প্রান্ত (১০:৩০ এর দিক)
+  const theta = (315 * Math.PI) / 180;
   const px = c + r * Math.sin(theta);
   const py = c - r * Math.cos(theta);
 
   return (
     <View style={{ width: size, height: size }}>
-      {/* গোল রিং, উপরের অংশে ফাঁক */}
       <View
         style={{
           width: size,
@@ -38,7 +33,6 @@ function RotateIcon({ size = 30, color = '#fff' }) {
           borderTopColor: 'transparent',
         }}
       />
-      {/* ফাঁকের দিকে মুখ করা তীরের মাথা (ত্রিভুজ) */}
       <View
         style={{
           position: 'absolute',
@@ -59,15 +53,12 @@ function RotateIcon({ size = 30, color = '#fff' }) {
   );
 }
 
-// ড্রপডাউনের অপশনসমূহ
 const OCCUPATION_OPTIONS = ['কৃষক', 'শ্রমিক', 'ব্যবসায়ী', 'গৃহিণী', 'অন্যান্য'];
 const GENDER_OPTIONS = ['পুরুষ', 'মহিলা', 'তৃতীয় লিঙ্গ'];
 const MARITAL_OPTIONS = ['বিবাহিত', 'অবিবাহিত', 'বিধবা', 'বিপত্নিক'];
-// সামাজিক অবস্থান (হতদরিদ্র, দরিদ্র, মধ্যবিত্ত, প্রতিবন্ধী) — অপশন ও কার্ডে ইংরেজিতে দেখানো হবে
 const SOCIAL_STATUS_OPTIONS = ['Extremely Poor', 'Poor', 'Middle Class', 'Disabled'];
 const MARRIED = 'বিবাহিত';
 
-// ইউনিয়ন / পৌরসভা নির্বাচন: আগে ধরন, তারপর নাম, তারপর ওয়ার্ড (১–৯)
 const AREA_TYPE_UNION = 'ইউনিয়ন';
 const AREA_TYPE_POURASHAVA = 'পৌরসভা';
 const AREA_TYPE_OPTIONS = [AREA_TYPE_UNION, AREA_TYPE_POURASHAVA];
@@ -78,19 +69,14 @@ const AREA_NAMES = {
   ],
   [AREA_TYPE_POURASHAVA]: ['ফুলবাড়ীয়া পৌরসভা'],
 };
-// সব ইউনিয়ন ও পৌরসভায় ওয়ার্ড ১–৯ (ওয়ার্ড নম্বর ইংরেজি সংখ্যায় সংরক্ষিত হয়)
 const WARD_OPTIONS = ['১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
 
-// উপজেলা ও জেলা: লেখার বদলে ড্রপডাউন থেকে নির্বাচন
 const UPAZILA_OPTIONS = ['ফুলবাড়িয়া'];
 const DISTRICT_OPTIONS = ['ময়মনসিংহ', 'সিলেট'];
 
-// বাংলা সংখ্যা (০-৯) কে ইংরেজি সংখ্যায় রূপান্তর
 const toEnglishDigits = (text) =>
   String(text).replace(/[০-৯]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x09e6 + 48));
 
-// জন্ম তারিখ (DD/MM/YYYY) সঠিক কিনা যাচাই।
-// দিন বা মাস জানা না থাকলে ০০ দেওয়া যাবে: মাস ০০ হলে শুধু বছর ধরে, দিন ০০ হলে বছর ও মাস ধরে বয়স হিসাব হবে।
 const isValidDob = (value) => {
   const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(value);
   if (!match) return false;
@@ -105,17 +91,10 @@ const isValidDob = (value) => {
 
   if (year < 1900 || year > currentYear) return false;
   if (month > 12 || day > 31) return false;
-
-  // মাস অজানা (০০): শুধু বছর দিয়েই গ্রহণযোগ্য
   if (month === 0) return true;
-
-  // ভবিষ্যতের মাস নয়
   if (year === currentYear && month > currentMonth) return false;
-
-  // দিন অজানা (০০): বছর ও মাস দিয়েই গ্রহণযোগ্য
   if (day === 0) return true;
 
-  // দিন-মাস-বছর পূর্ণ: বাস্তব তারিখ ও ভবিষ্যতের নয়
   const date = new Date(year, month - 1, day);
   if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) {
     return false;
@@ -124,14 +103,9 @@ const isValidDob = (value) => {
   return date.getTime() <= now.getTime();
 };
 
-// ইংরেজি সংখ্যাকে বাংলা সংখ্যায় রূপান্তর (বয়স দেখানোর জন্য)
 const toBengaliDigits = (value) =>
   String(value).replace(/[0-9]/g, (d) => '০১২৩৪৫৬৭৮৯'[d]);
 
-// জন্ম তারিখ (DD/MM/YYYY) থেকে আজকের তারিখ পর্যন্ত বয়স হিসাব করা:
-// - পুরো তারিখ জানা থাকলে: বছর, মাস, দিন
-// - দিন ০০ হলে: বছর ও মাস
-// - মাস ০০ হলে: শুধু বছর (বছর-ভিত্তিক আনুমানিক হিসাব)
 const calculateAge = (value) => {
   if (!isValidDob(value)) return null;
 
@@ -147,7 +121,6 @@ const calculateAge = (value) => {
 
   let years = todayYear - birthYear;
 
-  // মাস অজানা: শুধু বছর
   if (birthMonth === 0) {
     return {
       years,
@@ -159,7 +132,6 @@ const calculateAge = (value) => {
 
   let months = todayMonth - birthMonth;
 
-  // দিন অজানা: বছর ও মাস
   if (birthDay === 0) {
     if (months < 0) {
       years -= 1;
@@ -173,11 +145,9 @@ const calculateAge = (value) => {
     };
   }
 
-  // পুরো তারিখ জানা: বছর, মাস, দিন
   let days = todayDay - birthDay;
   if (days < 0) {
     months -= 1;
-    // আগের মাসের মোট দিন যোগ করা
     days += new Date(todayYear, today.getMonth(), 0).getDate();
   }
   if (months < 0) {
@@ -193,7 +163,6 @@ const calculateAge = (value) => {
   };
 };
 
-// চাপ দিলে অপশন খোলে, একটি সিলেক্ট করা যায় — এমন ড্রপডাউন কম্পোনেন্ট
 function DropdownField({ label, value, placeholder, options, onSelect, onOpen }) {
   const [open, setOpen] = useState(false);
 
@@ -246,31 +215,24 @@ function DropdownField({ label, value, placeholder, options, onSelect, onOpen })
 
 export default function AddNewScreen({ onNext, onBack }) {
   const [image, setImage] = useState(null);
-  // এডিট/ক্রপ করা ছবি থেকে বের করা মুখের ভেক্টর এবং তার অবস্থা: 'idle' | 'extracting' | 'ready' | 'warning'
+  // অন-ডিভাইস AI ভেক্টর এবং তার অবস্থা: 'idle' | 'extracting' | 'ready' | 'warning'
   const [faceVector, setFaceVector] = useState(null);
   const [vectorStatus, setVectorStatus] = useState('idle');
   const [vectorMessage, setVectorMessage] = useState('');
   const vectorJobRef = useRef(0);
 
-  // ক্যামেরা সংক্রান্ত স্টেট: ক্যামেরা মডাল খোলা আছে কিনা, কোন ক্যামেরা (সামনে/পিছনে), ছবি তোলা চলছে কিনা
   const [cameraVisible, setCameraVisible] = useState(false);
   const [cameraFacing, setCameraFacing] = useState('back');
   const [isCapturing, setIsCapturing] = useState(false);
-  // সার্ভারে পাঠানোর সময় বাটন বন্ধ রাখতে (দুইবার চাপ ঠেকাতে)
   const [isSubmitting, setIsSubmitting] = useState(false);
-  // এনআইডি সার্ভারে আছে কিনা: 'idle' | 'checking' | 'exists' (আগেই আছে) | 'available' (নতুন) | 'error' (যাচাই করা যায়নি)
   const [nidStatus, setNidStatus] = useState('idle');
-  // স্বামী/স্ত্রীর এনআইডির অবস্থা: 'idle' | 'checking' | 'exists' (সার্ভারে আগেই কার্ড আছে) | 'same' (নিজের এনআইডির সমান) | 'available' | 'error'
   const [spouseStatus, setSpouseStatus] = useState('idle');
   const cameraRef = useRef(null);
   const { width: winWidth, height: winHeight } = useWindowDimensions();
-  // ক্যামেরার মাঝের বর্গাকার ফ্রেমের মাপ: শুধু এই ফ্রেমের ভেতরের অংশটুকুই সেভ হবে
   const frameSize = Math.min(winWidth * 0.88, winHeight * 0.5);
-  // তোলা ছবি ক্রপ করার কাজ (ছবির তথ্য থাকলে অদৃশ্য ভিউতে বসিয়ে মাঝের বর্গ অংশ ক্যাপচার হয়)
   const [cropJob, setCropJob] = useState(null);
   const cropRef = useRef(null);
   const cropDoneRef = useRef(false);
-  // ক্যামেরা ঘোরানোর আইকনের ঘূর্ণন অ্যানিমেশন
   const spinValue = useRef(new Animated.Value(0)).current;
   const spinCountRef = useRef(0);
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
@@ -293,7 +255,6 @@ export default function AddNewScreen({ onNext, onBack }) {
   const [upazila, setUpazila] = useState('');
   const [district, setDistrict] = useState('');
 
-  // জন্ম তারিখ: দিন, মাস, বছরের তিনটি ঘর থেকে একত্র করা (এক সংখ্যার দিন/মাসের আগে নিজে থেকে ০ বসবে)
   const dayPart = dobDay.length === 1 ? '0' + dobDay : dobDay;
   const monthPart = dobMonth.length === 1 ? '0' + dobMonth : dobMonth;
   const dob =
@@ -301,13 +262,13 @@ export default function AddNewScreen({ onNext, onBack }) {
       ? `${dayPart}/${monthPart}/${dobYear}`
       : '';
 
-  // ছবি এডিট বা ক্রপ হওয়ার সাথে সাথেই মুখের ভেক্টর বের করার ফাংশন
+  // ছবি এডিট বা ক্রপ হওয়ার সাথে সাথেই অন-ডিভাইস AI দিয়ে মুখের বায়োমেট্রিক ভেক্টর বের করা
   const processEditedPhoto = async (editedUri) => {
     const jobId = ++vectorJobRef.current;
     setImage(editedUri);
     setFaceVector(null);
     setVectorStatus('extracting');
-    setVectorMessage('মুখের ভেক্টর তৈরি হচ্ছে...');
+    setVectorMessage('AI দিয়ে মুখ শনাক্ত ও ভেক্টর তৈরি হচ্ছে...');
 
     const res = await extractFaceVectorFromImage(editedUri);
     if (jobId !== vectorJobRef.current) return null;
@@ -315,17 +276,16 @@ export default function AddNewScreen({ onNext, onBack }) {
     if (res.ok && res.vector) {
       setFaceVector(res.vector);
       setVectorStatus('ready');
-      setVectorMessage('মুখের ভেক্টর প্রস্তুত (সার্ভারে সংরক্ষণ হবে) ✓');
+      setVectorMessage('AI মুখের ভেক্টর প্রস্তুত (সার্ভারে সংরক্ষণ হবে) ✓');
       return res.vector;
     }
 
     setFaceVector(null);
     setVectorStatus('warning');
-    setVectorMessage(res.message || 'ভেক্টর তৈরি করা যায়নি।');
+    setVectorMessage(res.message || 'ছবিতে মুখ শনাক্ত করা যায়নি।');
     return null;
   };
 
-  // এনআইডি লেখার সময় (টাইপ থামার ০.৬ সেকেন্ড পর) সার্ভারে আগে থেকেই আছে কিনা যাচাই হয়
   useEffect(() => {
     const value = toEnglishDigits(nid).trim();
     if (!value || !/^\d+$/.test(value)) {
@@ -347,7 +307,6 @@ export default function AddNewScreen({ onNext, onBack }) {
     };
   }, [nid]);
 
-  // স্বামী/স্ত্রীর এনআইডি লেখার সময়ও একইভাবে যাচাই: সার্ভারে এই নম্বরের কার্ড থাকলে নিবন্ধন করা যাবে না
   useEffect(() => {
     if (maritalStatus !== MARRIED) {
       setSpouseStatus('idle');
@@ -378,80 +337,65 @@ export default function AddNewScreen({ onNext, onBack }) {
     };
   }, [spouseNid, nid, maritalStatus]);
 
-  // নিজের এনআইডি বা (বিবাহিত হলে) স্বামী/স্ত্রীর এনআইডি সার্ভারে থাকলে, অথবা জমা চলতে থাকলে নেক্সট বাটন বন্ধ
   const spouseBlocked = maritalStatus === MARRIED && (spouseStatus === 'exists' || spouseStatus === 'same');
   const nextBlocked = isSubmitting || vectorStatus === 'extracting' || nidStatus === 'exists' || spouseBlocked;
 
-  // জন্ম তারিখ সঠিক হলে বয়স নিজে থেকে হিসাব হবে, না হলে null
   const ageInfo = calculateAge(dob);
 
-  // কিবোর্ডের উচ্চতা, যাতে কিবোর্ড খোলা থাকলেও নিচের ঘরগুলো স্ক্রল করে দেখা যায়
   const [keyboardHeight, setKeyboardHeight] = useState(0);
   const scrollRef = useRef(null);
 
-  // দিন, মাস, বছরের ঘরের রেফ (এক ঘর পূর্ণ হলে পরের ঘরে কার্সর নেওয়ার জন্য)
   const dayRef = useRef(null);
   const monthRef = useRef(null);
   const yearRef = useRef(null);
 
-  // শুধু সংখ্যা রাখা (বাংলা সংখ্যা লিখলেও ইংরেজিতে বদলে যাবে)
   const cleanDigits = (text, max) => toEnglishDigits(text).replace(/\D/g, '').slice(0, max);
 
-  // দিন: সর্বোচ্চ ৩১ (০০ মানে দিন অজানা)। ৩১ এর বেশি লেখা যাবে না।
   const handleDayChange = (text) => {
     const value = cleanDigits(text, 2);
 
-    // প্রথম সংখ্যা ৪-৯ হলে দিন এক সংখ্যারই হবে (যেমন ৫ => ০৫), তাই নিজে থেকে ০ বসিয়ে পরের ঘরে যাবে
     if (value.length === 1 && parseInt(value, 10) > 3) {
       setDobDay('0' + value);
       if (monthRef.current) monthRef.current.focus();
       return;
     }
 
-    // দুই সংখ্যা ৩১ এর বেশি হলে গ্রহণ করা হবে না (আগের মানই থাকবে)
     if (value.length === 2 && parseInt(value, 10) > 31) return;
 
     setDobDay(value);
     if (value.length === 2 && monthRef.current) monthRef.current.focus();
   };
 
-  // মাস: সর্বোচ্চ ১২ (০০ মানে মাস অজানা)। ১২ এর বেশি লেখা যাবে না।
   const handleMonthChange = (text) => {
     const value = cleanDigits(text, 2);
 
-    // প্রথম সংখ্যা ২-৯ হলে মাস এক সংখ্যারই হবে (যেমন ৫ => ০৫), তাই নিজে থেকে ০ বসিয়ে পরের ঘরে যাবে
     if (value.length === 1 && parseInt(value, 10) > 1) {
       setDobMonth('0' + value);
       if (yearRef.current) yearRef.current.focus();
       return;
     }
 
-    // দুই সংখ্যা ১২ এর বেশি হলে গ্রহণ করা হবে না (আগের মানই থাকবে)
     if (value.length === 2 && parseInt(value, 10) > 12) return;
 
     setDobMonth(value);
     if (value.length === 2 && yearRef.current) yearRef.current.focus();
   };
 
-  // বছর: সর্বোচ্চ ৪ সংখ্যা, ৪ সংখ্যার বেশি লেখা যাবে না
   const handleYearChange = (text) => {
     setDobYear(cleanDigits(text, 4));
   };
 
-  // ঘর থেকে বেরোনোর সময় এক সংখ্যা থাকলে আগে ০ বসানো (যেমন ৫ => ০৫)
   const padOnBlur = (value, setter) => {
     if (value.length === 1) setter('0' + value);
     handleFieldBlur();
   };
 
-  // ঘর খালি থাকা অবস্থায় ব্যাকস্পেস চাপলে আগের ঘরে ফেরা
   const handleBackspaceToPrev = (value, prevRef) => ({ nativeEvent }) => {
     if (nativeEvent.key === 'Backspace' && value === '' && prevRef.current) {
       prevRef.current.focus();
     }
   };
 
-  // প্রতিটি ঘরের অবস্থান (y) ও বর্তমানে ফোকাসে থাকা ঘর মনে রাখার জন্য
   const fieldYRef = useRef({});
   const focusedFieldRef = useRef(null);
 
@@ -459,7 +403,6 @@ export default function AddNewScreen({ onNext, onBack }) {
     fieldYRef.current[key] = e.nativeEvent.layout.y;
   };
 
-  // নির্দিষ্ট ঘরটি স্ক্রল করে কিবোর্ডের উপরে দৃশ্যমান জায়গায় আনা (একটু দেরিতে, যাতে নিচের ফাঁকা জায়গা আগে তৈরি হয়ে যায়)
   const scrollToField = (key) => {
     setTimeout(() => {
       const y = fieldYRef.current[key];
@@ -478,17 +421,12 @@ export default function AddNewScreen({ onNext, onBack }) {
     focusedFieldRef.current = null;
   };
 
-  // স্ক্রলের বর্তমান অবস্থান ও দৃশ্যমান উচ্চতা মনে রাখা (ড্রপডাউন খুললে স্ক্রিন অকারণে নড়ানো ঠেকাতে)
   const scrollYRef = useRef(0);
   const viewHeightRef = useRef(0);
 
-  // ড্রপডাউনের একেকটি অপশনের আনুমানিক উচ্চতা ও (লেবেল + বাটন) এর উচ্চতা
   const OPTION_ITEM_HEIGHT = 48;
   const DROPDOWN_HEAD_HEIGHT = 76;
 
-  // ড্রপডাউন খুললে স্ক্রিন লাফিয়ে উঠবে না।
-  // অপশনের তালিকা স্ক্রিনের ভেতরে ঢুকে গেলে স্ক্রিন একদম নড়বে না;
-  // নিচে কেটে গেলে শুধু ততটুকুই (নিচের দিকে) আস্তে আস্তে স্ক্রল হবে যতটুকু হলে তালিকা দেখা যায়।
   const ensureOptionsVisible = (key, optionCount) => {
     setTimeout(() => {
       const y = fieldYRef.current[key];
@@ -497,9 +435,8 @@ export default function AddNewScreen({ onNext, onBack }) {
 
       const needBottom = y + DROPDOWN_HEAD_HEIGHT + optionCount * OPTION_ITEM_HEIGHT + 16;
       const visibleBottom = scrollYRef.current + viewH;
-      if (needBottom <= visibleBottom) return; // সবটাই দেখা যাচ্ছে, স্ক্রল দরকার নেই
+      if (needBottom <= visibleBottom) return;
 
-      // তালিকা অনেক লম্বা হলেও ঘরটির নিজের শিরোনাম যেন স্ক্রিনের উপরে হারিয়ে না যায়
       let target = Math.min(needBottom - viewH, y - 20);
       target = Math.max(0, target);
       if (target > scrollYRef.current) {
@@ -514,7 +451,6 @@ export default function AddNewScreen({ onNext, onBack }) {
 
     const showSub = Keyboard.addListener(showEvent, (e) => {
       setKeyboardHeight(e.endCoordinates ? e.endCoordinates.height : 0);
-      // কোনো ঘরে ফোকাস থাকলে কিবোর্ড আসার পর সেই ঘর স্ক্রল করে দেখানো হবে
       if (focusedFieldRef.current) {
         scrollToField(focusedFieldRef.current);
       }
@@ -529,14 +465,13 @@ export default function AddNewScreen({ onNext, onBack }) {
     };
   }, []);
 
-  // গ্যালারি থেকে ছবি বাছাই ও এডিট (১:১ ক্রপ) করার ফাংশন — এডিট শেষ হলেই মুখের ভেক্টর বের হবে
   const pickImageFromGallery = async () => {
     try {
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ImagePicker.MediaTypeOptions.Images,
         allowsEditing: true,
         aspect: [1, 1],
-        quality: 0.8,
+        quality: 0.9,
       });
 
       if (!result.canceled && result.assets && result.assets[0]) {
@@ -548,7 +483,6 @@ export default function AddNewScreen({ onNext, onBack }) {
     }
   };
 
-  // ছবির ঘরে চাপ দিলে ক্যামেরা খুলবে। অনুমতি না দিলে সরাসরি গ্যালারি খুলবে
   const openCamera = async () => {
     Keyboard.dismiss();
 
@@ -572,14 +506,11 @@ export default function AddNewScreen({ onNext, onBack }) {
     setCameraVisible(false);
   };
 
-  // ছবির আসল মাপ জানা (ক্রপের হিসাবের জন্য)
   const getImageSize = (uri) =>
     new Promise((resolve, reject) => {
       Image.getSize(uri, (w, h) => resolve({ w, h }), reject);
     });
 
-  // ক্যামেরার মাঝের বাটনে চাপ দিলে ছবি তোলা হবে।
-  // পুরো ছবি সেভ হয় না: ক্যামেরার মাঝের বর্গাকার ফ্রেমে যতটুকু দেখা যাচ্ছিল শুধু ততটুকু কেটে সেভ হয়
   const takePicture = async () => {
     if (!cameraRef.current || isCapturing) return;
 
@@ -589,7 +520,6 @@ export default function AddNewScreen({ onNext, onBack }) {
       if (photo && photo.uri) {
         const size = await getImageSize(photo.uri);
         cropDoneRef.current = false;
-        // এখান থেকে ক্রপের কাজ handleCropImageLoaded এ চলবে; সেখানে শেষ হলে isCapturing বন্ধ হবে
         setCropJob({ uri: photo.uri, w: size.w, h: size.h });
         return;
       }
@@ -601,7 +531,6 @@ export default function AddNewScreen({ onNext, onBack }) {
     }
   };
 
-  // অদৃশ্য ভিউতে ছবি আঁকা হয়ে গেলে মাঝের বর্গ অংশটুকু ক্যাপচার করে মুখের ভেক্টর বের করা ও ফর্মে বসানো
   const handleCropImageLoaded = () => {
     if (cropDoneRef.current || !cropJob) return;
     cropDoneRef.current = true;
@@ -621,8 +550,6 @@ export default function AddNewScreen({ onNext, onBack }) {
     }, 120);
   };
 
-  // ক্যামেরার বাম পাশের গ্যালারি বাটন: ক্যামেরা বন্ধ করে গ্যালারি খোলা হবে
-  // (ক্যামেরা মডাল পুরো বন্ধ হওয়ার জন্য একটু অপেক্ষা, নাহলে আইফোনে গ্যালারি খুলতে সমস্যা হয়)
   const openGalleryFromCamera = () => {
     setCameraVisible(false);
     setTimeout(() => {
@@ -632,7 +559,6 @@ export default function AddNewScreen({ onNext, onBack }) {
 
   const toggleCameraFacing = () => {
     setCameraFacing((prev) => (prev === 'back' ? 'front' : 'back'));
-    // প্রতিবার চাপলে আইকন ১৮০° ঘুরবে
     spinCountRef.current += 1;
     Animated.timing(spinValue, {
       toValue: spinCountRef.current,
@@ -644,7 +570,6 @@ export default function AddNewScreen({ onNext, onBack }) {
 
   const spin = spinValue.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '180deg'] });
 
-  // ধরন (ইউনিয়ন/পৌরসভা) বদলালে নাম ও ওয়ার্ড মুছে যাবে
   const handleAreaTypeSelect = (option) => {
     if (option !== areaType) {
       setAreaName('');
@@ -653,13 +578,11 @@ export default function AddNewScreen({ onNext, onBack }) {
     setAreaType(option);
   };
 
-  // নাম বদলালে ওয়ার্ড মুছে যাবে
   const handleAreaNameSelect = (option) => {
     if (option !== areaName) setWard('');
     setAreaName(option);
   };
 
-  // বৈবাহিক অবস্থা পরিবর্তন: "বিবাহিত" ছাড়া অন্য কিছু হলে স্বামী/স্ত্রীর এনআইডি মুছে যাবে
   const handleMaritalSelect = (option) => {
     setMaritalStatus(option);
     if (option !== MARRIED) {
@@ -667,17 +590,14 @@ export default function AddNewScreen({ onNext, onBack }) {
     }
   };
 
-  // ডেটা সেভ এবং নেক্সট স্ক্রিনে যাওয়ার ফাংশন
   const handleNext = async () => {
     if (isSubmitting || vectorStatus === 'extracting') return;
 
-    // এনআইডি সার্ভারে আগেই থাকলে কোনোভাবেই নতুন নিবন্ধন হবে না
     if (nidStatus === 'exists') {
       Alert.alert('আগেই নিবন্ধিত', 'এই এনআইডি নম্বর সার্ভারে আগেই আছে, তাই এই নম্বরে নতুন নিবন্ধন করা যাবে না।');
       return;
     }
 
-    // স্বামী/স্ত্রীর এনআইডি সার্ভারে আগেই থাকলে বা নিজের এনআইডির সমান হলে নিবন্ধন হবে না
     if (maritalStatus === MARRIED && spouseStatus === 'exists') {
       Alert.alert('নিবন্ধন করা যাবে না', 'স্বামী/স্ত্রীর এনআইডি নম্বর দিয়ে সার্ভারে আগেই কার্ড আছে, তাই এই নিবন্ধন করা যাবে না।');
       return;
@@ -700,15 +620,19 @@ export default function AddNewScreen({ onNext, onBack }) {
       return;
     }
 
-    // বিবাহিত হলে স্বামী/স্ত্রীর এনআইডি বাধ্যতামূলক
     if (maritalStatus === MARRIED && !spouseNid.trim()) {
       Alert.alert('সতর্কতা', 'বিবাহিত হলে স্বামী/স্ত্রীর এনআইডি কার্ড নম্বর দেওয়া বাধ্যতামূলক!');
       return;
     }
 
+    // ছবি দেওয়া থাকলে অবশ্যই AI দিয়ে মুখ শনাক্ত ও ভেক্টর তৈরি হতে হবে
+    if (image && (!Array.isArray(faceVector) || faceVector.length === 0)) {
+      Alert.alert('স্পষ্ট মুখ প্রয়োজন', vectorMessage || 'ছবিতে স্পষ্ট মুখ শনাক্ত করা যায়নি। দয়া করে মুখ সোজা রেখে আবার ছবি তুলুন।');
+      return;
+    }
+
     setIsSubmitting(true);
     try {
-      // জমা দেওয়ার ঠিক আগে আরেকবার সার্ভারে যাচাই (এর মাঝে অন্য কেউ একই এনআইডি দিয়ে থাকতে পারে)
       const fresh = await checkNidOnServer(toEnglishDigits(nid).trim());
       if (fresh.ok && fresh.exists) {
         setNidStatus('exists');
@@ -725,12 +649,6 @@ export default function AddNewScreen({ onNext, onBack }) {
         }
       }
 
-      // ছবি থাকলে এবং ভেক্টর এখনো বের না হয়ে থাকলে জমা দেওয়ার আগে অবশ্যই বের করে নেবে
-      let finalVector = faceVector;
-      if (image && (!Array.isArray(finalVector) || finalVector.length === 0)) {
-        finalVector = await processEditedPhoto(image);
-      }
-
       const existingData = await AsyncStorage.getItem(STORAGE_KEY);
       let list = existingData ? JSON.parse(existingData) : [];
 
@@ -742,8 +660,7 @@ export default function AddNewScreen({ onNext, onBack }) {
       const newItem = {
         id: Date.now().toString(),
         image,
-        // এডিট/ক্রপ করা ছবি থেকে বের করা মুখের ভেক্টর — সার্ভারে স্থায়ীভাবে সংরক্ষিত হবে
-        faceVector: finalVector || null,
+        faceVector: faceVector || null,
         name: name.trim(),
         fatherName: fatherName.trim(),
         motherName: motherName.trim(),
@@ -760,15 +677,12 @@ export default function AddNewScreen({ onNext, onBack }) {
         areaType,
         areaName,
         ward,
-        // পুরোনো কোড (কার্ড/সার্ভার) যাতে ভেঙে না যায়, তাই village ঘরে এখন ইউনিয়ন/পৌরসভার নাম যাচ্ছে
         village: areaName,
         upazila: upazila.trim(),
         district: district.trim(),
-        // কার্ড খোলার (নিবন্ধনের) তারিখ: যে মুহূর্তে তথ্য জমা দেওয়া হচ্ছে সেই সময়, সার্ভারে যাবে
         createdAt: new Date().toISOString()
       };
 
-      // মূল কাজ: আগে সার্ভারে সংরক্ষণ। সার্ভারে সংরক্ষণ না হলে কার্ড খোলা হবে না
       const result = await sendRegistrationToServer(newItem);
 
       if (!result.ok) {
@@ -780,14 +694,12 @@ export default function AddNewScreen({ onNext, onBack }) {
         return;
       }
 
-      // সার্ভারের তৈরি ইউনিক কোড, কার্ড খোলার তারিখ ও ভেক্টর স্ট্যাটাস বসিয়ে নেওয়া
       newItem.uniqueCode = result.card.uniqueCode;
       newItem.createdAt = result.card.createdAt;
       newItem.hasFace = Boolean(result.card.hasFace);
 
-      // ছবি থাকলে এবং সার্ভারে ভেক্টর সেভ না হয়ে থাকলে আরেকবার আলাদাভাবে সেভের চেষ্টা
-      if (finalVector && !newItem.hasFace && newItem.uniqueCode) {
-        const retryVec = await saveFaceVectorOnServer(newItem.uniqueCode, finalVector);
+      if (faceVector && !newItem.hasFace && newItem.uniqueCode) {
+        const retryVec = await saveFaceVectorOnServer(newItem.uniqueCode, faceVector);
         if (retryVec.ok) {
           newItem.hasFace = true;
         }
@@ -796,7 +708,6 @@ export default function AddNewScreen({ onNext, onBack }) {
       list.unshift(newItem);
       await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(list));
 
-      // সফলভাবে সেভ হওয়ার পর card.js (onNext) এ ডেটা পাঠিয়ে দেওয়া
       if (onNext) {
         onNext(newItem);
       }
@@ -835,7 +746,6 @@ export default function AddNewScreen({ onNext, onBack }) {
           )}
         </TouchableOpacity>
 
-        {/* এডিট করা ছবি থেকে মুখের ভেক্টর বের করার অবস্থা */}
         {vectorStatus !== 'idle' && (
           <View style={styles.vectorStatusRow}>
             {vectorStatus === 'extracting' && (
@@ -983,7 +893,6 @@ export default function AddNewScreen({ onNext, onBack }) {
         <Text style={styles.hintText}>দিন সর্বোচ্চ ৩১, মাস সর্বোচ্চ ১২ এবং বছর ৪ সংখ্যার হবে। দিন বা মাস জানা না থাকলে ০০ লিখুন</Text>
       </View>
 
-      {/* বয়স: জন্ম তারিখ থেকে নিজে থেকে বসে, হাতে লেখা যায় না */}
       <View style={styles.inputGroup}>
         <Text style={styles.label}>Age (বয়স):</Text>
         <View style={[styles.input, styles.readOnlyBox]}>
@@ -1015,7 +924,6 @@ export default function AddNewScreen({ onNext, onBack }) {
         />
       </View>
 
-      {/* "বিবাহিত" সিলেক্ট করলে স্বামী/স্ত্রীর এনআইডি দেওয়ার ঘর খুলবে (বাধ্যতামূলক) */}
       {maritalStatus === MARRIED && (
         <View style={styles.inputGroup} onLayout={onFieldLayout('spouseNid')}>
           <Text style={styles.label}>Spouse NID Card No. (স্বামী/স্ত্রীর এনআইডি নম্বর): *</Text>
@@ -1075,7 +983,6 @@ export default function AddNewScreen({ onNext, onBack }) {
         />
       </View>
 
-      {/* ধাপে ধাপে নির্বাচন: ধরন → নাম → ওয়ার্ড */}
       <View style={styles.inputGroup} onLayout={onFieldLayout('areaType')}>
         <DropdownField
           label="Type (ধরন):"
@@ -1137,7 +1044,6 @@ export default function AddNewScreen({ onNext, onBack }) {
         />
       </View>
 
-      {/* নেক্সট বাটন */}
       <TouchableOpacity
         style={[styles.btn, nextBlocked && { opacity: 0.5 }]}
         onPress={handleNext}
@@ -1154,14 +1060,13 @@ export default function AddNewScreen({ onNext, onBack }) {
         <Text style={styles.btnText}>ফিরে যান</Text>
       </TouchableOpacity>
 
-      {/* ক্যামেরা স্ক্রিন: মাঝে বর্গাকার ফ্রেম (শুধু এটুকুই সেভ হবে), নিচে বামে গ্যালারি, মাঝে ছবি তোলা, ডানে ক্যামেরা ঘোরানো */}
+      {/* ক্যামেরা স্ক্রিন */}
       <Modal
         visible={cameraVisible}
         animationType="slide"
         onRequestClose={closeCamera}
       >
         <View style={styles.cameraScreen}>
-          {/* উপরে বন্ধ করার বাটন ও শিরোনাম */}
           <View style={styles.cameraTopBar}>
             <TouchableOpacity style={styles.cameraCloseBtn} onPress={closeCamera}>
               <Text style={styles.cameraCloseText}>✕</Text>
@@ -1169,7 +1074,6 @@ export default function AddNewScreen({ onNext, onBack }) {
             <Text style={styles.cameraTitle}>ছবি তুলুন</Text>
           </View>
 
-          {/* মাঝের অংশ: ক্যামেরার ফ্রেম ও নির্দেশনা */}
           <View style={styles.cameraMiddle}>
             <View style={[styles.cameraFrame, { width: frameSize, height: frameSize }]}>
               {cameraVisible && (
@@ -1179,7 +1083,6 @@ export default function AddNewScreen({ onNext, onBack }) {
                   facing={cameraFacing}
                 />
               )}
-              {/* ফ্রেমের চার কোণের দাগ: ছবির যে অংশ সেভ হবে তা বোঝানোর ইশারা */}
               <View style={[styles.corner, styles.cornerTL]} pointerEvents="none" />
               <View style={[styles.corner, styles.cornerTR]} pointerEvents="none" />
               <View style={[styles.corner, styles.cornerBL]} pointerEvents="none" />
@@ -1190,15 +1093,12 @@ export default function AddNewScreen({ onNext, onBack }) {
             </Text>
           </View>
 
-          {/* নিচের বাটন বার */}
           <View style={styles.cameraBottomBar}>
-            {/* বাম: স্টোরেজ থেকে ছবি আপলোড (add_photo.xml) */}
             <TouchableOpacity style={styles.cameraSideBtn} onPress={openGalleryFromCamera}>
               <Image source={{ uri: 'add_photo' }} style={styles.cameraSideIconImg} resizeMode="contain" />
               <Text style={styles.cameraSideText}>গ্যালারি</Text>
             </TouchableOpacity>
 
-            {/* মাঝ: ছবি তোলা */}
             <TouchableOpacity
               style={styles.shutterOuter}
               onPress={takePicture}
@@ -1212,7 +1112,6 @@ export default function AddNewScreen({ onNext, onBack }) {
               )}
             </TouchableOpacity>
 
-            {/* ডান: সামনে/পিছনের ক্যামেরা পাল্টানো (নিজে আঁকা ঘূর্ণন আইকন) */}
             <TouchableOpacity
               style={styles.cameraSideBtn}
               onPress={toggleCameraFacing}
@@ -1225,7 +1124,6 @@ export default function AddNewScreen({ onNext, onBack }) {
             </TouchableOpacity>
           </View>
 
-          {/* অদৃশ্য ক্রপ ভিউ: তোলা ছবির মাঝের বর্গ অংশ এখানে বসিয়ে ক্যাপচার করা হয় (স্ক্রিনের বাইরে থাকে) */}
           {cropJob ? (
             <View style={styles.cropOffscreen} pointerEvents="none">
               <View
@@ -1271,9 +1169,8 @@ const styles = StyleSheet.create({
   vectorStatusRow: { flexDirection: 'row', alignItems: 'center', marginTop: 8, paddingHorizontal: 12 },
   vectorStatusText: { fontSize: 12, color: '#1A365D', textAlign: 'center' },
   vectorReady: { color: '#28a745', fontWeight: 'bold' },
-  vectorWarning: { color: '#856404' },
+  vectorWarning: { color: '#dc3545', fontWeight: 'bold' },
 
-  /* ক্যামেরা স্ক্রিন */
   cameraScreen: { flex: 1, backgroundColor: '#000' },
   cameraTopBar: { paddingTop: 40, paddingHorizontal: 20, paddingBottom: 10, flexDirection: 'row', alignItems: 'center' },
   cameraCloseBtn: { width: 40, height: 40, borderRadius: 20, backgroundColor: 'rgba(255,255,255,0.15)', justifyContent: 'center', alignItems: 'center' },
@@ -1306,13 +1203,11 @@ const styles = StyleSheet.create({
   nidExists: { color: '#dc3545', fontWeight: 'bold' },
   nidAvailable: { color: '#28a745' },
 
-  /* জন্ম তারিখের তিনটি ছোট ছক (দিন, মাস, বছর) */
   dobRow: { flexDirection: 'row' },
   dobBox: { flex: 1, marginRight: 8, paddingHorizontal: 4, textAlign: 'center' },
   dobYearBox: { flex: 1.6, marginRight: 0 },
   hintText: { fontSize: 11, color: '#888', marginTop: 4 },
 
-  /* ড্রপডাউন (পেশা, লিঙ্গ, বৈবাহিক অবস্থা) */
   dropdownBox: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   dropdownValue: { fontSize: 16, color: '#000', flex: 1 },
   dropdownPlaceholder: { fontSize: 16, color: '#999', flex: 1 },
@@ -1323,7 +1218,6 @@ const styles = StyleSheet.create({
   optionText: { fontSize: 16, color: '#333' },
   optionTextSelected: { color: '#007bff', fontWeight: 'bold' },
 
-  /* বয়সের ঘর (শুধু দেখার জন্য) */
   readOnlyBox: { justifyContent: 'center', backgroundColor: '#e9ecef' },
   readOnlyValue: { fontSize: 16, color: '#000', fontWeight: 'bold' },
   readOnlyPlaceholder: { fontSize: 14, color: '#999' },
