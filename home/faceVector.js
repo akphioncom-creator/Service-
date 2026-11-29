@@ -47,6 +47,73 @@ export function normalizeVector(raw) {
   return resized.map((v) => Number((v / norm).toFixed(6)));
 }
 
+// Base64 স্ট্রিংকে সরাসরি Uint8Array বাইনারি বাইটে রূপান্তর
+function decodeBase64ToUint8Array(base64Input) {
+  const clean = String(base64Input || '').replace(/\s+/g, '');
+  if (!clean) return null;
+
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const lookup = new Uint8Array(256);
+  for (let i = 0; i < chars.length; i += 1) {
+    lookup[chars.charCodeAt(i)] = i;
+  }
+
+  let len = clean.length;
+  while (len > 0 && clean[len - 1] === '=') {
+    len -= 1;
+  }
+
+  const byteLen = Math.floor((len * 3) / 4);
+  const bytes = new Uint8Array(byteLen);
+  let p = 0;
+
+  for (let i = 0; i < len; i += 4) {
+    const e1 = lookup[clean.charCodeAt(i)];
+    const e2 = lookup[clean.charCodeAt(i + 1)];
+    const e3 = i + 2 < len ? lookup[clean.charCodeAt(i + 2)] : 0;
+    const e4 = i + 3 < len ? lookup[clean.charCodeAt(i + 3)] : 0;
+
+    bytes[p] = (e1 << 2) | (e2 >> 4);
+    p += 1;
+    if (p < byteLen) {
+      bytes[p] = ((e2 & 15) << 4) | (e3 >> 2);
+      p += 1;
+    }
+    if (p < byteLen) {
+      bytes[p] = ((e3 & 3) << 6) | e4;
+      p += 1;
+    }
+  }
+
+  return bytes;
+}
+
+// যেকোনো ফাইল URI থেকে বাইনারি Uint8Array পড়া
+async function readBinaryBytes(fileUri) {
+  const response = await fetch(fileUri);
+  const blob = await response.blob();
+
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      try {
+        const dataUrl = String(reader.result || '');
+        const base64Part = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+        const bytes = decodeBase64ToUint8Array(base64Part);
+        if (!bytes || bytes.length === 0) {
+          reject(new Error('ফাইলের বাইট পড়া যায়নি'));
+          return;
+        }
+        resolve(bytes);
+      } catch (err) {
+        reject(err);
+      }
+    };
+    reader.onerror = () => reject(new Error('ফাইল রিডার ত্রুটি'));
+    reader.readAsDataURL(blob);
+  });
+}
+
 // মডেল ফাইলটি ফোনের লোকাল স্টোরেজে সংরক্ষণ করে file:// পাথ রিটার্ন করা
 async function resolveLocalModelFileUri() {
   const modelRequire = require('../assets/models/mobilefacenet.tflite');
@@ -113,12 +180,77 @@ async function resolveLocalModelFileUri() {
   throw new Error('মডেল ফাইলটি ফোনের লোকাল স্টোরেজে লোড করা যায়নি। ইন্টারনেট সংযোগ পরীক্ষা করুন।');
 }
 
-// MobileFaceNet (.tflite) মডেলটি লোকাল ফাইল পাথ থেকে লোড করে ক্যাশ রাখা
+// লোকাল .tflite ফাইল থেকে সরাসরি বাইনারি ArrayBuffer তৈরি করা
+async function loadMobileFaceNetArrayBuffer(localModelUri) {
+  // পদ্ধতি ১: আধুনিক Expo FileSystem File.bytes()
+  if (FileSystem.File) {
+    try {
+      const file = new FileSystem.File(localModelUri);
+      if (file.exists && typeof file.bytes === 'function') {
+        const u8 = await file.bytes();
+        if (u8 && u8.byteLength > 100000) {
+          return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+        }
+      }
+    } catch (_) {
+      // পরবর্তী পদ্ধতি চেষ্টা করা হবে
+    }
+  }
+
+  // পদ্ধতি ২: FileSystem.readAsStringAsync ('base64')
+  if (typeof FileSystem.readAsStringAsync === 'function') {
+    try {
+      const base64Str = await FileSystem.readAsStringAsync(localModelUri, {
+        encoding: 'base64',
+      });
+      const u8 = decodeBase64ToUint8Array(base64Str);
+      if (u8 && u8.byteLength > 100000) {
+        return u8.buffer;
+      }
+    } catch (_) {
+      // পরবর্তী পদ্ধতি চেষ্টা করা হবে
+    }
+  }
+
+  // পদ্ধতি ৩: fetch + FileReader ফলব্যাক
+  const u8 = await readBinaryBytes(localModelUri);
+  if (u8 && u8.byteLength > 100000) {
+    return u8.buffer;
+  }
+
+  throw new Error('মডেল ফাইল থেকে ArrayBuffer তৈরি করা যায়নি।');
+}
+
+// MobileFaceNet (.tflite) মডেলটি ArrayBuffer দিয়ে সরাসরি Nitro TfliteModule-এ লোড করা
 async function getMobileFaceNetModel() {
   if (cachedTfliteModel) return cachedTfliteModel;
   if (!modelLoadPromise) {
     modelLoadPromise = (async () => {
       const localModelUri = await resolveLocalModelFileUri();
+      const modelBuffer = await loadMobileFaceNetArrayBuffer(localModelUri);
+
+      if (!modelBuffer || modelBuffer.byteLength < 100000) {
+        throw new Error('মডেল বাফার খালি বা অসম্পূর্ণ।');
+      }
+
+      // সরাসরি Nitro TfliteModule.createModel(ArrayBuffer, delegates) কল করা
+      try {
+        const { NitroModules } = require('react-native-nitro-modules');
+        if (NitroModules && typeof NitroModules.createHybridObject === 'function') {
+          const tfliteModule = NitroModules.createHybridObject('TfliteModule');
+          if (tfliteModule && typeof tfliteModule.createModel === 'function') {
+            const model = await tfliteModule.createModel(modelBuffer, []);
+            if (model) {
+              cachedTfliteModel = model;
+              return model;
+            }
+          }
+        }
+      } catch (nitroErr) {
+        console.warn('Direct Nitro TfliteModule fallback:', nitroErr);
+      }
+
+      // ফলব্যাক: loadTensorflowModel
       const model = await loadTensorflowModel({ url: localModelUri });
       cachedTfliteModel = model;
       return model;
@@ -138,59 +270,6 @@ function getImageDimensions(uri) {
       (width, height) => resolve({ width, height }),
       (err) => reject(err)
     );
-  });
-}
-
-// 112x112 ক্রপ করা ছবির URI থেকে বাইনারি বাইট অ্যারে পড়া
-async function readImageBytes(imageUri) {
-  const response = await fetch(imageUri);
-  const blob = await response.blob();
-
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      try {
-        const dataUrl = String(reader.result || '');
-        const base64Part = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
-        if (!base64Part) {
-          reject(new Error('ছবির বাইট পড়া যায়নি'));
-          return;
-        }
-        const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-        const lookup = new Uint8Array(256);
-        for (let i = 0; i < chars.length; i += 1) {
-          lookup[chars.charCodeAt(i)] = i;
-        }
-        let len = base64Part.length;
-        while (len > 0 && base64Part[len - 1] === '=') len -= 1;
-
-        const byteLen = Math.floor((len * 3) / 4);
-        const bytes = new Uint8Array(byteLen);
-        let p = 0;
-        for (let i = 0; i < len; i += 4) {
-          const e1 = lookup[base64Part.charCodeAt(i)];
-          const e2 = lookup[base64Part.charCodeAt(i + 1)];
-          const e3 = i + 2 < len ? lookup[base64Part.charCodeAt(i + 2)] : 0;
-          const e4 = i + 3 < len ? lookup[base64Part.charCodeAt(i + 3)] : 0;
-
-          bytes[p] = (e1 << 2) | (e2 >> 4);
-          p += 1;
-          if (p < byteLen) {
-            bytes[p] = ((e2 & 15) << 4) | (e3 >> 2);
-            p += 1;
-          }
-          if (p < byteLen) {
-            bytes[p] = ((e3 & 3) << 6) | e4;
-            p += 1;
-          }
-        }
-        resolve(bytes);
-      } catch (err) {
-        reject(err);
-      }
-    };
-    reader.onerror = () => reject(new Error('ফাইল রিডার ত্রুটি'));
-    reader.readAsDataURL(blob);
   });
 }
 
@@ -663,7 +742,7 @@ export async function extractFaceVectorFromImage(imageUri) {
     );
 
     // ধাপ ৩: 112x112 ক্রপ করা মুখের পিক্সেল থেকে Float32 টেনসর তৈরি
-    const bytes = await readImageBytes(croppedFace.uri);
+    const bytes = await readBinaryBytes(croppedFace.uri);
     const decoded = decodeBaselineJpeg(bytes);
     if (!decoded) {
       return {
