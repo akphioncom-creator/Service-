@@ -208,9 +208,40 @@ export async function saveFaceVectorOnServer(uniqueCode, faceVector) {
     if (res.ok) {
       return { ok: true, card: json.card || null };
     }
-    return { ok: false, status: res.status, message: json.error || 'ভেক্টর সংরক্ষণ করা যায়নি।' };
+    return { ok: false, status: res.status, message: json.error || json.message || 'ভেক্টর সংরক্ষণ করা যায়নি।' };
   } catch (error) {
     console.error('saveFaceVectorOnServer error:', error);
+    return { ok: false, status: 0, message: NETWORK_ERROR_MESSAGE };
+  }
+}
+
+// এনআইডি নম্বর অথবা ১২ ডিজিটের কার্ড কোড দিয়ে আগে তৈরি করা কার্ডে AI মুখের ভেক্টর সেভ/আপডেট করা
+export async function saveFaceVectorByNidOrCode(nidOrCode, faceVector) {
+  try {
+    const cleanKey = String(nidOrCode || '').trim();
+    if (!cleanKey) {
+      return { ok: false, status: 400, message: 'এনআইডি নম্বর অথবা কার্ড কোড লিখুন।' };
+    }
+    if (!Array.isArray(faceVector) || faceVector.length === 0) {
+      return { ok: false, status: 400, message: 'ভেক্টর সঠিক নয়।' };
+    }
+
+    const res = await authedFetch(`${API.cards()}/face-bind`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nidOrCode: cleanKey, faceVector }),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (res.ok && json.ok !== false) {
+      return { ok: true, card: json.card || null };
+    }
+    return {
+      ok: false,
+      status: res.status,
+      message: json.error || json.message || 'এই এনআইডি বা কার্ড কোডে কার্ড পাওয়া যায়নি।',
+    };
+  } catch (error) {
+    console.error('saveFaceVectorByNidOrCode error:', error);
     return { ok: false, status: 0, message: NETWORK_ERROR_MESSAGE };
   }
 }
@@ -310,7 +341,7 @@ export async function searchFaceOnServer(faceVector) {
       }
       return { ok: true, ...json };
     }
-    return { ok: false, status: res.status, message: json.error || 'মুখ যাচাই করা যায়নি।' };
+    return { ok: false, status: res.status, message: json.error || json.message || 'মুখ যাচাই করা যায়নি।' };
   } catch (error) {
     console.error('searchFaceOnServer error:', error);
     return { ok: false, status: 0, message: NETWORK_ERROR_MESSAGE };
