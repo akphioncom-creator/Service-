@@ -1,5 +1,8 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { StyleSheet, Text, View, TextInput, FlatList, TouchableOpacity, Image, Alert, ActivityIndicator, ScrollView } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as FileSystem from 'expo-file-system';
+import * as ImagePicker from 'expo-image-picker';
 import API from '../apiConfig';
 import {
   fetchCardsFromServer,
@@ -7,13 +10,53 @@ import {
   getAuthToken,
   resetAllScansOnServer,
   fetchScanSummary,
+  saveFaceVectorOnServer,
+  saveFaceVectorByNidOrCode,
 } from './serverApi';
+import { extractFaceVectorFromImage } from './faceVector';
 
-// ব্যক্তির তথ্য ও স্ক্যানের চিহ্ন (লাল/সবুজ) দুটোই এখন সার্ভার থেকে আসে (item.scannedAt)
+// ব্যক্তির তথ্য, AI ফেস ভেক্টর ও স্ক্যানের চিহ্ন (লাল/সবুজ) সার্ভার ও লোকাল স্টোরেজে সংরক্ষিত থাকে
 const PAGE_SIZE = 30;
+const STORAGE_KEY = 'smart_cards_data';
+
+// লিগ্যাসি FileSystem API নিরাপদে লোড করা (Expo SDK 54+ সামঞ্জস্যের জন্য)
+function getLegacyFileSystem() {
+  try {
+    return require('expo-file-system/legacy');
+  } catch (_) {
+    return FileSystem;
+  }
+}
 
 // যেকোনো মানকে নিরাপদে স্ট্রিং-এ রূপান্তর (খালি/undefined হলে ক্র্যাশ এড়াতে)
 const safeText = (value) => (value === undefined || value === null ? '' : String(value));
+
+// কার্ড অবজেক্ট বা স্ট্রিং থেকে নিরাপদে ১২৮-মাত্রার ভেক্টর অ্যারে বের করা
+const parseVectorArray = (raw) => {
+  if (!raw) return null;
+  let arr = raw;
+  if (typeof raw === 'string') {
+    try {
+      arr = JSON.parse(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+  if (!Array.isArray(arr) || arr.length === 0) return null;
+  const nums = arr.map((v) => Number(v));
+  if (nums.some((v) => !Number.isFinite(v))) return null;
+  return nums;
+};
+
+const getItemFaceVector = (item) => {
+  if (!item) return null;
+  return (
+    parseVectorArray(item.faceVector) ||
+    parseVectorArray(item.face_vector) ||
+    parseVectorArray(item.vector) ||
+    null
+  );
+};
 
 // পেশার পাঁচটি ভাগ এবং প্রতিটির সামাজিক অবস্থার চারটি ভাগ (কার্ড তৈরির ফর্মের তালিকার সাথে হুবহু মিল রাখতে হবে)
 const OCCUPATION_OPTIONS = ['কৃষক', 'শ্রমিক', 'ব্যবসায়ী', 'গৃহিণী', 'অন্যান্য'];
@@ -84,6 +127,10 @@ export default function PersonListScreen({ onBack }) {
   const [error, setError] = useState('');
   const [token, setToken] = useState(null); // ছবি দেখানোর জন্য
   const [restarting, setRestarting] = useState(false); // রিস্টার্ট চলাকালীন বারবার চাপ ঠেকাতে
+  // কোন কার্ডের সম্পূর্ণ ভেক্টর খোলা আছে এবং কোন কার্ডে ভেক্টর তৈরি হচ্ছে তার স্টেট
+  const [expandedVectorKey, setExpandedVectorKey] = useState(null);
+  const [vectorSavingKey, setVectorSavingKey] = useState(null);
+  const [vectorSavingStep, setVectorSavingStep] = useState('');
 
   const mountedRef = useRef(true);
   const requestIdRef = useRef(0); // দ্রুত সার্চ করলে পুরনো উত্তর যেন নতুনটাকে ঢেকে না দেয়
@@ -93,6 +140,82 @@ export default function PersonListScreen({ onBack }) {
     return () => {
       mountedRef.current = false;
     };
+  }, []);
+
+  // লোকাল AsyncStorage-এর ভেক্টর তথ্যের সাথে সার্ভারের তালিকা মিলিয়ে ভেক্টরসহ সেভ রাখা
+  const mergeAndPersistVectors = useCallback(async (serverItems, mode, previousItems = []) => {
+    try {
+      const rawStored = await AsyncStorage.getItem(STORAGE_KEY);
+      const localList = rawStored ? JSON.parse(rawStored) : [];
+      const localByCode = new Map();
+      const localByNid = new Map();
+
+      if (Array.isArray(localList)) {
+        localList.forEach((loc) => {
+          const vec = getItemFaceVector(loc);
+          if (vec) {
+            if (loc.uniqueCode) localByCode.set(String(loc.uniqueCode), vec);
+            if (loc.nid) localByNid.set(String(loc.nid), vec);
+          }
+        });
+      }
+
+      const enrichedIncoming = serverItems.map((srv) => {
+        const serverVec = getItemFaceVector(srv);
+        const cachedVec =
+          serverVec ||
+          (srv.uniqueCode ? localByCode.get(String(srv.uniqueCode)) : null) ||
+          (srv.nid ? localByNid.get(String(srv.nid)) : null) ||
+          null;
+        const hasFace = Boolean(srv.hasFace || srv.has_face || (cachedVec && cachedVec.length > 0));
+
+        return {
+          ...srv,
+          faceVector: cachedVec,
+          hasFace,
+        };
+      });
+
+      const mergedForState =
+        mode === 'more'
+          ? [
+              ...previousItems,
+              ...enrichedIncoming.filter(
+                (n) => !previousItems.some((p) => p.uniqueCode === n.uniqueCode)
+              ),
+            ]
+          : enrichedIncoming;
+
+      // লোকাল AsyncStorage-এ ভেক্টরসহ আপডেট করে সংরক্ষণ
+      const updatedLocalMap = new Map();
+      if (Array.isArray(localList)) {
+        localList.forEach((loc) => {
+          const key = String(loc.uniqueCode || loc.nid || loc.id || '');
+          if (key) updatedLocalMap.set(key, loc);
+        });
+      }
+
+      mergedForState.forEach((card) => {
+        const key = String(card.uniqueCode || card.nid || card.id || '');
+        if (!key) return;
+        const prev = updatedLocalMap.get(key) || {};
+        const vec = getItemFaceVector(card) || getItemFaceVector(prev) || null;
+        updatedLocalMap.set(key, {
+          ...prev,
+          ...card,
+          faceVector: vec,
+          hasFace: Boolean(card.hasFace || prev.hasFace || (vec && vec.length > 0)),
+        });
+      });
+
+      const finalLocalArray = Array.from(updatedLocalMap.values()).slice(0, 2000);
+      await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(finalLocalArray));
+
+      return mergedForState;
+    } catch (storageErr) {
+      console.warn('[PersonList] AsyncStorage vector sync warning:', storageErr);
+      return serverItems;
+    }
   }, []);
 
   // সার্ভার থেকে একটি পাতা আনা। mode: 'initial' (নতুন করে) | 'more' (আরও) | 'refresh' (টেনে রিফ্রেশ)
@@ -111,11 +234,32 @@ export default function PersonListScreen({ onBack }) {
       if (!mountedRef.current || reqId !== requestIdRef.current) return;
 
       if (tk) setToken(tk);
-      setItems((prev) =>
-        mode === 'more'
-          ? [...prev, ...result.items.filter((n) => !prev.some((p) => p.uniqueCode === n.uniqueCode))]
-          : result.items
-      );
+
+      setItems((prev) => {
+        // প্রথমে তাৎক্ষণিক রেন্ডারের জন্য আগের ভেক্টর ধরে রাখা
+        const quickMerged =
+          mode === 'more'
+            ? [...prev, ...result.items.filter((n) => !prev.some((p) => p.uniqueCode === n.uniqueCode))]
+            : result.items.map((srv) => {
+                const existing = prev.find((p) => p.uniqueCode === srv.uniqueCode);
+                const vec = getItemFaceVector(srv) || getItemFaceVector(existing);
+                return {
+                  ...srv,
+                  faceVector: vec,
+                  hasFace: Boolean(srv.hasFace || srv.has_face || (existing && existing.hasFace) || vec),
+                };
+              });
+
+        // ব্যাকগ্রাউন্ডে AsyncStorage থেকে ভেক্টর মিলিয়ে সেভ ও স্টেট আপডেট
+        mergeAndPersistVectors(result.items, mode, prev).then((fullyMerged) => {
+          if (mountedRef.current && reqId === requestIdRef.current) {
+            setItems(fullyMerged);
+          }
+        });
+
+        return quickMerged;
+      });
+
       setTotal(result.total);
       setPage(result.page);
     } else {
@@ -125,7 +269,7 @@ export default function PersonListScreen({ onBack }) {
     setLoading(false);
     setLoadingMore(false);
     setRefreshing(false);
-  }, []);
+  }, [mergeAndPersistVectors]);
 
   // টাইপ থামার ০.৪ সেকেন্ড পর সার্ভারে খোঁজা হবে (প্রতিটি অক্ষরে নয়)
   useEffect(() => {
@@ -148,6 +292,122 @@ export default function PersonListScreen({ onBack }) {
     const q = searchQuery.trim();
     if (q === debouncedQuery) loadPage(1, q, 'initial');
     else setDebouncedQuery(q);
+  };
+
+  // নির্দিষ্ট কার্ডের ছবি থেকে AI ভেক্টর বের করে সার্ভারে ও লোকাল স্টোরেজে ভেক্টরসহ সেভ করা
+  const generateAndSaveVectorForCard = async (item, forcePickGallery = false) => {
+    const cardKey = safeText(item.uniqueCode || item.nid || item.id);
+    if (!cardKey || vectorSavingKey) return;
+
+    setVectorSavingKey(cardKey);
+    setVectorSavingStep('ছবি প্রস্তুত হচ্ছে...');
+
+    try {
+      let localImageUri = null;
+
+      if (!forcePickGallery && item.photoUrl && token && item.uniqueCode) {
+        const legacyFS = getLegacyFileSystem();
+        const cacheDir = FileSystem.cacheDirectory || legacyFS.cacheDirectory || FileSystem.documentDirectory || legacyFS.documentDirectory;
+        if (cacheDir && typeof legacyFS.downloadAsync === 'function') {
+          try {
+            setVectorSavingStep('সার্ভার থেকে ছবি নামানো হচ্ছে...');
+            const targetPath = `${cacheDir}card_vec_${item.uniqueCode}_${Date.now()}.jpg`;
+            const dl = await legacyFS.downloadAsync(API.cardPhoto(item.uniqueCode), targetPath, {
+              headers: { Authorization: `Bearer ${token}` },
+            });
+            if (dl && dl.status === 200 && dl.uri) {
+              localImageUri = dl.uri;
+            }
+          } catch (dlErr) {
+            console.warn('[PersonList] Server photo download fallback to gallery:', dlErr.message);
+          }
+        }
+      }
+
+      if (!localImageUri) {
+        const picked = await ImagePicker.launchImageLibraryAsync({
+          mediaTypes: ImagePicker.MediaTypeOptions.Images,
+          allowsEditing: true,
+          aspect: [1, 1],
+          quality: 0.9,
+        });
+        if (picked.canceled || !picked.assets || !picked.assets[0]) {
+          setVectorSavingKey(null);
+          setVectorSavingStep('');
+          return;
+        }
+        localImageUri = picked.assets[0].uri;
+      }
+
+      const extracted = await extractFaceVectorFromImage(localImageUri, (progressMsg) => {
+        if (progressMsg) setVectorSavingStep(progressMsg);
+      });
+
+      if (!extracted.ok || !extracted.vector) {
+        Alert.alert('ভেক্টর তৈরি হয়নি', extracted.message || 'ছবিতে স্পষ্ট মুখ শনাক্ত করা যায়নি।');
+        return;
+      }
+
+      setVectorSavingStep('সার্ভারে ভেক্টর সেভ হচ্ছে...');
+      let saveRes = { ok: false, message: 'সার্ভার ফাংশন পাওয়া যায়নি' };
+      if (typeof saveFaceVectorOnServer === 'function' && item.uniqueCode) {
+        saveRes = await saveFaceVectorOnServer(item.uniqueCode, extracted.vector);
+      }
+      if (!saveRes.ok && typeof saveFaceVectorByNidOrCode === 'function') {
+        saveRes = await saveFaceVectorByNidOrCode(item.nid || item.uniqueCode, extracted.vector);
+      }
+
+      if (!saveRes.ok) {
+        Alert.alert('সার্ভারে সেভ হয়নি', saveRes.message || 'ভেক্টর সার্ভারে সংরক্ষণ করা যায়নি।');
+        return;
+      }
+
+      // লোকাল AsyncStorage ও তালিকার স্টেটে ভেক্টরসহ সেভ করা
+      const updatedItems = items.map((row) =>
+        safeText(row.uniqueCode || row.nid || row.id) === cardKey
+          ? { ...row, faceVector: extracted.vector, hasFace: true }
+          : row
+      );
+      setItems(updatedItems);
+      setExpandedVectorKey(cardKey);
+
+      try {
+        const rawStored = await AsyncStorage.getItem(STORAGE_KEY);
+        const list = rawStored ? JSON.parse(rawStored) : [];
+        let foundInLocal = false;
+        const nextLocal = Array.isArray(list)
+          ? list.map((loc) => {
+              if (
+                (item.uniqueCode && String(loc.uniqueCode) === String(item.uniqueCode)) ||
+                (item.nid && String(loc.nid) === String(item.nid))
+              ) {
+                foundInLocal = true;
+                return { ...loc, faceVector: extracted.vector, hasFace: true };
+              }
+              return loc;
+            })
+          : [];
+
+        if (!foundInLocal) {
+          nextLocal.unshift({
+            ...item,
+            faceVector: extracted.vector,
+            hasFace: true,
+          });
+        }
+        await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(nextLocal.slice(0, 2000)));
+      } catch (e) {
+        console.warn('[PersonList] Local vector save warning:', e);
+      }
+
+      Alert.alert('সফল', `${safeText(item.name)}-এর কার্ডে ১২৮-মাত্রার AI ভেক্টর সংরক্ষিত হয়েছে!`);
+    } catch (err) {
+      console.error('[PersonList] Vector generate/save error:', err);
+      Alert.alert('ত্রুটি', 'ভেক্টর তৈরি ও সংরক্ষণ করার সময় সমস্যা হয়েছে।');
+    } finally {
+      setVectorSavingKey(null);
+      setVectorSavingStep('');
+    }
   };
 
   // তালিকায় যা দেখানো হবে:
@@ -197,6 +457,17 @@ export default function PersonListScreen({ onBack }) {
     }
     setItems((prev) => prev.filter((r) => r.uniqueCode !== item.uniqueCode));
     setTotal((prev) => Math.max(0, prev - 1));
+
+    try {
+      const rawStored = await AsyncStorage.getItem(STORAGE_KEY);
+      if (rawStored) {
+        const list = JSON.parse(rawStored);
+        if (Array.isArray(list)) {
+          const filtered = list.filter((r) => String(r.uniqueCode) !== String(item.uniqueCode));
+          await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(filtered));
+        }
+      }
+    } catch (_) {}
   };
 
   // রিস্টার্ট: সার্ভারে সবার স্ক্যানের চিহ্ন মুছে ফেলা, ফলে সবাই আবার সবুজ হবে এবং সবার কার্ড আবার স্ক্যান করা যাবে
@@ -434,6 +705,14 @@ export default function PersonListScreen({ onBack }) {
               ? { uri: API.cardPhoto(item.uniqueCode), headers: { Authorization: `Bearer ${token}` } }
               : null;
 
+          // ব্যক্তির ১২৮-মাত্রার AI ফেস ভেক্টর
+          const cardKey = safeText(item.uniqueCode || item.nid || item.id);
+          const faceVector = getItemFaceVector(item);
+          const hasVectorArray = Array.isArray(faceVector) && faceVector.length > 0;
+          const hasServerVector = Boolean(item.hasFace || item.has_face || hasVectorArray);
+          const isExpanded = expandedVectorKey === cardKey;
+          const isSavingThisVector = vectorSavingKey === cardKey;
+
           return (
             <View style={[styles.card, isScanned ? styles.cardScanned : styles.cardNotScanned]}>
               <Text style={styles.index}>#{index + 1}</Text>
@@ -476,6 +755,65 @@ export default function PersonListScreen({ onBack }) {
                     <Text style={styles.codeText} selectable>{item.uniqueCode}</Text>
                   </View>
                 ) : null}
+
+                {/* AI ফেস ভেক্টর সংরক্ষণ ও প্রদর্শন বক্স */}
+                <View style={styles.vectorBox}>
+                  <View style={styles.vectorHeaderRow}>
+                    <Text
+                      style={[
+                        styles.vectorBadgeText,
+                        hasServerVector ? styles.vectorBadgeOk : styles.vectorBadgeMissing,
+                      ]}
+                    >
+                      {hasVectorArray
+                        ? `AI ভেক্টর সংরক্ষিত ✓ (${faceVector.length}D)`
+                        : hasServerVector
+                        ? 'AI ভেক্টর সার্ভারে সংরক্ষিত ✓'
+                        : 'AI ভেক্টর সংরক্ষিত নেই'}
+                    </Text>
+
+                    {hasVectorArray ? (
+                      <TouchableOpacity
+                        style={styles.vectorToggleBtn}
+                        onPress={() => setExpandedVectorKey(isExpanded ? null : cardKey)}
+                      >
+                        <Text style={styles.vectorToggleBtnText}>
+                          {isExpanded ? 'লুকান' : 'সম্পূর্ণ দেখুন'}
+                        </Text>
+                      </TouchableOpacity>
+                    ) : null}
+                  </View>
+
+                  {hasVectorArray ? (
+                    <Text style={styles.vectorValuesText} selectable>
+                      {isExpanded
+                        ? `[${faceVector.join(', ')}]`
+                        : `[${faceVector.slice(0, 4).join(', ')}, ...]`}
+                    </Text>
+                  ) : null}
+
+                  {/* ভেক্টর না থাকলে (অথবা পূর্ণ ভেক্টর ডেটা লোড না থাকলে) কার্ড থেকেই ভেক্টর তৈরি ও সেভ বাটন */}
+                  {!hasVectorArray && (
+                    <View style={styles.vectorActionRow}>
+                      <TouchableOpacity
+                        style={[styles.saveVectorBtn, isSavingThisVector && { opacity: 0.6 }]}
+                        onPress={() => generateAndSaveVectorForCard(item, false)}
+                        disabled={Boolean(vectorSavingKey)}
+                      >
+                        {isSavingThisVector ? (
+                          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                            <ActivityIndicator size="small" color="#fff" style={{ marginRight: 6 }} />
+                            <Text style={styles.saveVectorBtnText}>{vectorSavingStep || 'প্রসেস হচ্ছে...'}</Text>
+                          </View>
+                        ) : (
+                          <Text style={styles.saveVectorBtnText}>
+                            {photoSource ? 'ভেক্টর তৈরি ও সেভ করুন' : 'ছবি দিয়ে ভেক্টর সেভ করুন'}
+                          </Text>
+                        )}
+                      </TouchableOpacity>
+                    </View>
+                  )}
+                </View>
 
                 {/* স্ক্যান স্ট্যাটাস */}
                 <Text style={[styles.statusText, isScanned ? styles.statusScanned : styles.statusNotScanned]}>
@@ -546,6 +884,67 @@ const styles = StyleSheet.create({
   codeBox: { flexDirection: 'row', alignItems: 'center', marginTop: 4, backgroundColor: '#eef4ff', paddingVertical: 3, paddingHorizontal: 8, borderRadius: 4, alignSelf: 'flex-start' },
   codeLabel: { fontSize: 12, color: '#1A365D', marginRight: 6 },
   codeText: { fontSize: 13, fontWeight: 'bold', color: '#1A365D', letterSpacing: 0.5 },
+
+  vectorBox: {
+    marginTop: 5,
+    backgroundColor: '#ffffff',
+    borderWidth: 1,
+    borderColor: '#d0d7de',
+    borderRadius: 6,
+    paddingVertical: 5,
+    paddingHorizontal: 8,
+  },
+  vectorHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  vectorBadgeText: {
+    fontSize: 11,
+    fontWeight: 'bold',
+  },
+  vectorBadgeOk: {
+    color: '#198754',
+  },
+  vectorBadgeMissing: {
+    color: '#b45309',
+  },
+  vectorToggleBtn: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    backgroundColor: '#eef4ff',
+    borderRadius: 4,
+    marginLeft: 6,
+  },
+  vectorToggleBtnText: {
+    fontSize: 10,
+    fontWeight: 'bold',
+    color: '#1A365D',
+  },
+  vectorValuesText: {
+    fontSize: 10,
+    color: '#334155',
+    marginTop: 3,
+    fontFamily: 'monospace',
+  },
+  vectorActionRow: {
+    marginTop: 5,
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  saveVectorBtn: {
+    backgroundColor: '#1A365D',
+    paddingVertical: 5,
+    paddingHorizontal: 10,
+    borderRadius: 5,
+    alignSelf: 'flex-start',
+  },
+  saveVectorBtnText: {
+    color: '#fff',
+    fontSize: 11,
+    fontWeight: 'bold',
+  },
+
   deleteBtn: { padding: 8, backgroundColor: '#ffffff', borderRadius: 6, marginLeft: 8, justifyContent: 'center', alignItems: 'center' },
   deleteIconStyle: { width: 22, height: 22, tintColor: '#dc3545' },
   centerSpinner: { marginTop: 40 },
