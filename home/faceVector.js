@@ -10,9 +10,11 @@ import { loadTensorflowModel } from 'react-native-fast-tflite';
 
 const VECTOR_DIM = 128;
 const MODEL_INPUT_SIZE = 112;
-const MODEL_FILENAME = 'mobilefacenet.tflite';
-const BACKUP_MODEL_URL =
-  'https://github.com/MCarlomagno/FaceRecognitionAuth/raw/master/assets/mobilefacenet.tflite';
+const MODEL_FILENAME = 'mobilefacenet_v1.tflite';
+const DIRECT_MODEL_URLS = [
+  'https://github.com/MCarlomagno/FaceRecognitionAuth/raw/master/assets/mobilefacenet.tflite',
+  'https://huggingface.co/litert-community/MobileFaceNet/resolve/main/mobilefacenet.tflite',
+];
 
 let cachedTfliteModel = null;
 let modelLoadPromise = null;
@@ -23,6 +25,19 @@ let customModelExtractor = null;
  */
 export function registerFaceModelExtractor(extractorFn) {
   customModelExtractor = typeof extractorFn === 'function' ? extractorFn : null;
+}
+
+// নির্দিষ্ট সময়ের বেশি আটকে থাকলে টাইমআউট এরর দেওয়া
+function withTimeout(promise, ms, errorMessage) {
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(errorMessage));
+    }, ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
 }
 
 // ভেক্টরকে ১২৮-মাত্রায় মিলিয়ে L2-normalize করা
@@ -47,7 +62,7 @@ export function normalizeVector(raw) {
   return resized.map((v) => Number((v / norm).toFixed(6)));
 }
 
-// Base64 স্ট্রিংকে সরাসরি Uint8Array বাইনারি বাইটে রূপান্তর
+// Base64 স্ট্রিংকে Uint8Array বাইনারি বাইটে রূপান্তর (ফলব্যাকের জন্য)
 function decodeBase64ToUint8Array(base64Input) {
   const clean = String(base64Input || '').replace(/\s+/g, '');
   if (!clean) return null;
@@ -88,8 +103,8 @@ function decodeBase64ToUint8Array(base64Input) {
   return bytes;
 }
 
-// যেকোনো ফাইল URI থেকে বাইনারি Uint8Array পড়া
-async function readBinaryBytes(fileUri) {
+// ছোট ক্রপ করা JPEG ছবির URI থেকে বাইনারি Uint8Array পড়া
+async function readSmallImageBytes(fileUri) {
   const response = await fetch(fileUri);
   const blob = await response.blob();
 
@@ -101,7 +116,7 @@ async function readBinaryBytes(fileUri) {
         const base64Part = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
         const bytes = decodeBase64ToUint8Array(base64Part);
         if (!bytes || bytes.length === 0) {
-          reject(new Error('ফাইলের বাইট পড়া যায়নি'));
+          reject(new Error('ছবির বাইট পড়া যায়নি'));
           return;
         }
         resolve(bytes);
@@ -114,114 +129,153 @@ async function readBinaryBytes(fileUri) {
   });
 }
 
-// মডেল ফাইলটি ফোনের লোকাল স্টোরেজে সংরক্ষণ করে file:// পাথ রিটার্ন করা
-async function resolveLocalModelFileUri() {
-  const modelRequire = require('../assets/models/mobilefacenet.tflite');
-  const asset = Asset.fromModule(modelRequire);
+// নেটিভ XHR দিয়ে লোকাল file:// ফাইলকে <10ms সময়ে সরাসরি ArrayBuffer হিসেবে পড়া
+function readLocalFileAsArrayBufferXHR(fileUri) {
+  return new Promise((resolve, reject) => {
+    try {
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', fileUri, true);
+      xhr.responseType = 'arraybuffer';
+      xhr.onload = () => {
+        if (xhr.response && xhr.response.byteLength > 100000) {
+          resolve(xhr.response);
+        } else {
+          reject(new Error('XHR বাফার খালি এসেছে'));
+        }
+      };
+      xhr.onerror = () => reject(new Error('XHR লোকাল ফাইল পড়তে ব্যর্থ'));
+      xhr.send(null);
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
 
+// মডেল ফাইলটি ফোনের লোকাল স্টোরেজে আছে কিনা দেখা বা দ্রুত ডাউনলোড করে সংরক্ষণ করা
+async function resolveLocalModelFileUri() {
+  // ১. ফোনের documentDirectory-তে আগে থেকেই সেভ থাকলে ০ মিলিসেকেন্ডে রিটার্ন
+  if (FileSystem.documentDirectory) {
+    const cachedPath = `${FileSystem.documentDirectory}${MODEL_FILENAME}`;
+    try {
+      const info = await FileSystem.getInfoAsync(cachedPath);
+      if (info.exists && (info.size || 0) > 1000000) {
+        return cachedPath;
+      }
+    } catch (_) {
+      // পরবর্তী ধাপ দেখা হবে
+    }
+  }
+
+  // ২. আধুনিক FileSystem.Paths.document-এ সেভ থাকলে রিটার্ন
+  if (FileSystem.File && FileSystem.Paths) {
+    try {
+      const existingFile = new FileSystem.File(FileSystem.Paths.document, MODEL_FILENAME);
+      if (existingFile.exists && existingFile.size > 1000000) {
+        return existingFile.uri;
+      }
+    } catch (_) {
+      // পরবর্তী ধাপ দেখা হবে
+    }
+  }
+
+  // ৩. APK-এর ভেতরে বান্ডেল করা localUri থাকলে (টানেল ডাউনলোড ছাড়াই) তাৎক্ষণিক ব্যবহার
   try {
-    if (!asset.localUri) {
-      await asset.downloadAsync();
+    const modelRequire = require('../assets/models/mobilefacenet.tflite');
+    const asset = Asset.fromModule(modelRequire);
+    if (asset.localUri && asset.localUri.startsWith('file://')) {
+      return asset.localUri;
     }
   } catch (_) {
-    // টানেল থেকে Asset.downloadAsync ব্যর্থ হলে নিচের FileSystem ডাউনলোড কাজ করবে
+    // সরাসরি CDN থেকে ডাউনলোড করা হবে
   }
 
-  if (asset.localUri && asset.localUri.startsWith('file://')) {
-    return asset.localUri;
-  }
-
-  const candidateUrls = [asset.uri, BACKUP_MODEL_URL].filter(Boolean);
-
-  // আধুনিক Expo FileSystem API (SDK 54+)
-  if (FileSystem.File && FileSystem.Paths) {
-    const targetFile = new FileSystem.File(FileSystem.Paths.document, MODEL_FILENAME);
-    if (targetFile.exists && targetFile.size > 100000) {
-      return targetFile.uri;
-    }
-
-    for (let i = 0; i < candidateUrls.length; i += 1) {
-      try {
-        await FileSystem.File.downloadFileAsync(candidateUrls[i], targetFile, {
-          idempotent: true,
-        });
-        if (targetFile.exists && targetFile.size > 100000) {
-          return targetFile.uri;
-        }
-      } catch (_) {
-        // পরবর্তী সোর্স চেষ্টা করা হবে
-      }
-    }
-  }
-
-  // লিগ্যাসি Expo FileSystem API ফলব্যাক
+  // ৪. ধীরগতির Expo Tunnel এড়িয়ে সরাসরি ফাস্ট CDN থেকে একবার ডাউনলোড করে স্থায়ীভাবে সেভ করা
   if (FileSystem.documentDirectory && typeof FileSystem.downloadAsync === 'function') {
     const targetPath = `${FileSystem.documentDirectory}${MODEL_FILENAME}`;
-    const info = await FileSystem.getInfoAsync(targetPath);
-    if (info.exists && (info.size || 0) > 100000) {
-      return targetPath;
-    }
-
-    for (let i = 0; i < candidateUrls.length; i += 1) {
+    for (let i = 0; i < DIRECT_MODEL_URLS.length; i += 1) {
       try {
-        const dl = await FileSystem.downloadAsync(candidateUrls[i], targetPath);
+        const dl = await withTimeout(
+          FileSystem.downloadAsync(DIRECT_MODEL_URLS[i], targetPath),
+          20000,
+          'AI মডেল ডাউনলোডে বেশি সময় লাগছে (ইন্টারনেট সংযোগ ধীর)।'
+        );
         if (dl && dl.status === 200) {
           const downloadedInfo = await FileSystem.getInfoAsync(targetPath);
-          if (downloadedInfo.exists && (downloadedInfo.size || 0) > 100000) {
+          if (downloadedInfo.exists && (downloadedInfo.size || 0) > 1000000) {
             return targetPath;
           }
         }
       } catch (_) {
-        // পরবর্তী সোর্স চেষ্টা করা হবে
+        // পরবর্তী মিরর URL চেষ্টা করা হবে
       }
     }
   }
 
-  throw new Error('মডেল ফাইলটি ফোনের লোকাল স্টোরেজে লোড করা যায়নি। ইন্টারনেট সংযোগ পরীক্ষা করুন।');
+  if (FileSystem.File && FileSystem.Paths) {
+    const targetFile = new FileSystem.File(FileSystem.Paths.document, MODEL_FILENAME);
+    for (let i = 0; i < DIRECT_MODEL_URLS.length; i += 1) {
+      try {
+        await withTimeout(
+          FileSystem.File.downloadFileAsync(DIRECT_MODEL_URLS[i], targetFile, {
+            idempotent: true,
+          }),
+          20000,
+          'AI মডেল ডাউনলোডে বেশি সময় লাগছে (ইন্টারনেট সংযোগ ধীর)।'
+        );
+        if (targetFile.exists && targetFile.size > 1000000) {
+          return targetFile.uri;
+        }
+      } catch (_) {
+        // পরবর্তী মিরর URL চেষ্টা করা হবে
+      }
+    }
+  }
+
+  throw new Error('ইন্টারনেট গতি অত্যন্ত কম হওয়ায় প্রথমবার AI মডেলটি নামানো যায়নি। ভালো নেটওয়ার্কে একবার চেষ্টা করুন।');
 }
 
-// লোকাল .tflite ফাইল থেকে সরাসরি বাইনারি ArrayBuffer তৈরি করা
+// লোকাল .tflite ফাইল থেকে দ্রুত ArrayBuffer তৈরি করা
 async function loadMobileFaceNetArrayBuffer(localModelUri) {
-  // পদ্ধতি ১: আধুনিক Expo FileSystem File.bytes()
+  // পদ্ধতি ১: নেটিভ XHR arraybuffer (< 10ms, কোনো JS লুপ নেই)
+  try {
+    const buf = await readLocalFileAsArrayBufferXHR(localModelUri);
+    if (buf && buf.byteLength > 1000000) {
+      return buf;
+    }
+  } catch (_) {
+    // পরবর্তী পদ্ধতি দেখা হবে
+  }
+
+  // পদ্ধতি ২: আধুনিক Expo FileSystem File.bytes()
   if (FileSystem.File) {
     try {
       const file = new FileSystem.File(localModelUri);
       if (file.exists && typeof file.bytes === 'function') {
         const u8 = await file.bytes();
-        if (u8 && u8.byteLength > 100000) {
+        if (u8 && u8.byteLength > 1000000) {
           return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
         }
       }
     } catch (_) {
-      // পরবর্তী পদ্ধতি চেষ্টা করা হবে
+      // পরবর্তী পদ্ধতি দেখা হবে
     }
   }
 
-  // পদ্ধতি ২: FileSystem.readAsStringAsync ('base64')
+  // পদ্ধতি ৩: Base64 ফলব্যাক
   if (typeof FileSystem.readAsStringAsync === 'function') {
-    try {
-      const base64Str = await FileSystem.readAsStringAsync(localModelUri, {
-        encoding: 'base64',
-      });
-      const u8 = decodeBase64ToUint8Array(base64Str);
-      if (u8 && u8.byteLength > 100000) {
-        return u8.buffer;
-      }
-    } catch (_) {
-      // পরবর্তী পদ্ধতি চেষ্টা করা হবে
+    const base64Str = await FileSystem.readAsStringAsync(localModelUri, {
+      encoding: 'base64',
+    });
+    const u8 = decodeBase64ToUint8Array(base64Str);
+    if (u8 && u8.byteLength > 1000000) {
+      return u8.buffer;
     }
-  }
-
-  // পদ্ধতি ৩: fetch + FileReader ফলব্যাক
-  const u8 = await readBinaryBytes(localModelUri);
-  if (u8 && u8.byteLength > 100000) {
-    return u8.buffer;
   }
 
   throw new Error('মডেল ফাইল থেকে ArrayBuffer তৈরি করা যায়নি।');
 }
 
-// MobileFaceNet (.tflite) মডেলটি ArrayBuffer দিয়ে সরাসরি Nitro TfliteModule-এ লোড করা
+// MobileFaceNet (.tflite) মডেলটি মেমোরিতে লোড করে ক্যাশ রাখা
 async function getMobileFaceNetModel() {
   if (cachedTfliteModel) return cachedTfliteModel;
   if (!modelLoadPromise) {
@@ -229,11 +283,6 @@ async function getMobileFaceNetModel() {
       const localModelUri = await resolveLocalModelFileUri();
       const modelBuffer = await loadMobileFaceNetArrayBuffer(localModelUri);
 
-      if (!modelBuffer || modelBuffer.byteLength < 100000) {
-        throw new Error('মডেল বাফার খালি বা অসম্পূর্ণ।');
-      }
-
-      // সরাসরি Nitro TfliteModule.createModel(ArrayBuffer, delegates) কল করা
       try {
         const { NitroModules } = require('react-native-nitro-modules');
         if (NitroModules && typeof NitroModules.createHybridObject === 'function') {
@@ -250,7 +299,6 @@ async function getMobileFaceNetModel() {
         console.warn('Direct Nitro TfliteModule fallback:', nitroErr);
       }
 
-      // ফলব্যাক: loadTensorflowModel
       const model = await loadTensorflowModel({ url: localModelUri });
       cachedTfliteModel = model;
       return model;
@@ -671,28 +719,42 @@ function buildMobileFaceNetInputTensor(decoded) {
  * ছবির URI থেকে অন-ডিভাইস AI মডেল (ML Kit Face Detection + MobileFaceNet TFLite) চালিয়ে
  * ১২৮-মাত্রার বায়োমেট্রিক ফেস ভেক্টর বের করে।
  */
-export async function extractFaceVectorFromImage(imageUri) {
+export async function extractFaceVectorFromImage(imageUri, onProgress) {
   if (!imageUri) {
     return { ok: false, reason: 'NO_IMAGE', message: 'কোনো ছবি দেওয়া হয়নি।' };
   }
+
+  const startTime = Date.now();
+  const report = (msg) => {
+    if (typeof onProgress === 'function') {
+      try {
+        onProgress(msg);
+      } catch (_) {}
+    }
+  };
 
   try {
     if (customModelExtractor) {
       const rawVector = await customModelExtractor(imageUri);
       const normalized = normalizeVector(rawVector);
       if (normalized) {
-        return { ok: true, vector: normalized };
+        return { ok: true, vector: normalized, durationMs: Date.now() - startTime };
       }
     }
 
-    // ধাপ ১: ML Kit দিয়ে ছবিতে মুখ শনাক্ত করা
-    const faces = await FaceDetection.detect(imageUri, {
-      performanceMode: 'accurate',
-      landmarkMode: 'none',
-      contourMode: 'none',
-      classificationMode: 'none',
-      minFaceSize: 0.15,
-    });
+    // ধাপ ১: ML Kit দিয়ে ছবিতে মুখ শনাক্ত করা (দ্রুত 'fast' মোডে ~100ms)
+    report('১/৩: মুখ শনাক্ত করা হচ্ছে...');
+    const faces = await withTimeout(
+      FaceDetection.detect(imageUri, {
+        performanceMode: 'fast',
+        landmarkMode: 'none',
+        contourMode: 'none',
+        classificationMode: 'none',
+        minFaceSize: 0.15,
+      }),
+      8000,
+      'মুখ শনাক্তকরণে বেশি সময় লাগছে। আবার চেষ্টা করুন।'
+    );
 
     if (!Array.isArray(faces) || faces.length === 0) {
       return {
@@ -719,7 +781,8 @@ export async function extractFaceVectorFromImage(imageUri) {
       };
     }
 
-    // ধাপ ২: ছবির আসল মাপ নিয়ে মুখের অংশটুকু সামান্য মার্জিনসহ কেটে 112x112 করা
+    // ধাপ ২: মুখের অংশটুকু কেটে 112x112 করা ও পিক্সেল টেনসর তৈরি
+    report('২/৩: মুখের মাপ প্রক্রিয়াকরণ হচ্ছে...');
     const { width: imgW, height: imgH } = await getImageDimensions(imageUri);
     const padX = faceFrame.width * 0.12;
     const padY = faceFrame.height * 0.12;
@@ -738,11 +801,10 @@ export async function extractFaceVectorFromImage(imageUri) {
         { crop: { originX, originY, width: cropWidth, height: cropHeight } },
         { resize: { width: MODEL_INPUT_SIZE, height: MODEL_INPUT_SIZE } },
       ],
-      { compress: 1, format: ImageManipulator.SaveFormat.JPEG }
+      { compress: 0.95, format: ImageManipulator.SaveFormat.JPEG }
     );
 
-    // ধাপ ৩: 112x112 ক্রপ করা মুখের পিক্সেল থেকে Float32 টেনসর তৈরি
-    const bytes = await readBinaryBytes(croppedFace.uri);
+    const bytes = await readSmallImageBytes(croppedFace.uri);
     const decoded = decodeBaselineJpeg(bytes);
     if (!decoded) {
       return {
@@ -754,9 +816,14 @@ export async function extractFaceVectorFromImage(imageUri) {
 
     const inputTensor = buildMobileFaceNetInputTensor(decoded);
 
-    // ধাপ ৪: MobileFaceNet TFLite মডেল চালিয়ে ১২৮-মাত্রার বায়োমেট্রিক ভেক্টর বের করা
+    // ধাপ ৩: MobileFaceNet TFLite মডেল চালিয়ে ১২৮-মাত্রার বায়োমেট্রিক ভেক্টর বের করা
+    report('৩/৩: AI বায়োমেট্রিক ভেক্টর তৈরি হচ্ছে...');
     const model = await getMobileFaceNetModel();
-    const outputs = await model.run([inputTensor]);
+    const outputs = await withTimeout(
+      model.run([inputTensor]),
+      8000,
+      'AI ভেক্টর তৈরিতে বেশি সময় লাগছে।'
+    );
 
     if (!outputs || !outputs[0] || outputs[0].length === 0) {
       return {
@@ -777,13 +844,17 @@ export async function extractFaceVectorFromImage(imageUri) {
       };
     }
 
-    return { ok: true, vector: normalized };
+    return {
+      ok: true,
+      vector: normalized,
+      durationMs: Date.now() - startTime,
+    };
   } catch (error) {
     console.error('extractFaceVectorFromImage AI error:', error);
     return {
       ok: false,
       reason: 'AI_ERROR',
-      message: error && error.message ? `AI ত্রুটি: ${error.message}` : 'AI মুখ শনাক্তকরণে সমস্যা হয়েছে।',
+      message: error && error.message ? error.message : 'AI মুখ শনাক্তকরণে সমস্যা হয়েছে।',
     };
   }
 }
