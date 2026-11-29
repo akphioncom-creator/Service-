@@ -49,7 +49,9 @@
         {
           "photosPermission": "গ্যালারি থেকে ছবি বাছাই করার জন্য অনুমতি প্রয়োজন।"
         }
-      ]
+      ],
+      "expo-asset",
+      "react-native-fast-tflite"
     ],
     "extra": {
       "eas": {
@@ -58,4 +60,3 @@
     }
   }
 }
-
