@@ -1,5 +1,21 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { StyleSheet, Text, View, TextInput, TouchableOpacity, Alert, Image, ScrollView, Keyboard, Platform, Modal, ActivityIndicator, Animated, Easing, useWindowDimensions } from 'react-native';
+import {
+  StyleSheet,
+  Text,
+  View,
+  TextInput,
+  TouchableOpacity,
+  Alert,
+  Image,
+  ScrollView,
+  Keyboard,
+  Platform,
+  Modal,
+  ActivityIndicator,
+  Animated,
+  Easing,
+  useWindowDimensions,
+} from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -10,6 +26,7 @@ import { sendRegistrationToServer, checkNidOnServer, saveFaceVectorOnServer } fr
 import { extractFaceVectorFromImage } from './faceVector';
 
 const STORAGE_KEY = 'smart_cards_data';
+const CREATED_CARDS_STORAGE_KEY = 'smart_app_created_cards';
 const CROP_DP = 480;
 
 function RotateIcon({ size = 30, color = '#fff' }) {
@@ -75,7 +92,7 @@ const UPAZILA_OPTIONS = ['ফুলবাড়িয়া'];
 const DISTRICT_OPTIONS = ['ময়মনসিংহ', 'সিলেট'];
 
 const toEnglishDigits = (text) =>
-  String(text).replace(/[০-৯]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x09e6 + 48));
+  String(text || '').replace(/[০-৯]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x09e6 + 48));
 
 const isValidDob = (value) => {
   const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(value);
@@ -605,6 +622,29 @@ export default function AddNewScreen({ onNext, onBack }) {
     }
   };
 
+  // ভেক্টরটি সার্ভারে সেভ হওয়া শতভাগ নিশ্চিত করা (সর্বোচ্চ ২ বার চেষ্টা)
+  const uploadVectorToServerGuaranteed = async (uniqueCode, vector) => {
+    if (!uniqueCode || !Array.isArray(vector) || vector.length === 0) {
+      return { ok: false, message: 'ভেক্টর বা কার্ড কোড পাওয়া যায়নি।' };
+    }
+
+    let lastResult = { ok: false, message: 'সার্ভারে ভেক্টর পাঠানো যায়নি।' };
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        console.log(`[AddNew] সার্ভারে AI ভেক্টর পাঠানো হচ্ছে (চেষ্টা ${attempt}, code=${uniqueCode})...`);
+        const res = await saveFaceVectorOnServer(uniqueCode, vector);
+        if (res && res.ok) {
+          console.log(`[AddNew] সার্ভারে AI ভেক্টর সফলভাবে সংরক্ষিত হয়েছে (code=${uniqueCode})`);
+          return { ok: true };
+        }
+        lastResult = res || lastResult;
+      } catch (err) {
+        lastResult = { ok: false, message: err.message || 'ভেক্টর আপলোড ত্রুটি' };
+      }
+    }
+    return lastResult;
+  };
+
   const handleNext = async () => {
     if (isSubmitting || vectorStatus === 'extracting') return;
 
@@ -666,6 +706,7 @@ export default function AddNewScreen({ onNext, onBack }) {
 
       const existingData = await AsyncStorage.getItem(STORAGE_KEY);
       let list = existingData ? JSON.parse(existingData) : [];
+      if (!Array.isArray(list)) list = [];
 
       if (list.length >= 2000) {
         Alert.alert('লিমিট পূর্ণ', 'সর্বোচ্চ ২০০০টি ডেটার সীমা পূর্ণ হয়ে গেছে!');
@@ -695,7 +736,7 @@ export default function AddNewScreen({ onNext, onBack }) {
         village: areaName,
         upazila: upazila.trim(),
         district: district.trim(),
-        createdAt: new Date().toISOString()
+        createdAt: new Date().toISOString(),
       };
 
       const result = await sendRegistrationToServer(newItem);
@@ -713,15 +754,30 @@ export default function AddNewScreen({ onNext, onBack }) {
       newItem.createdAt = result.card.createdAt;
       newItem.hasFace = Boolean(result.card.hasFace);
 
-      if (faceVector && !newItem.hasFace && newItem.uniqueCode) {
-        const retryVec = await saveFaceVectorOnServer(newItem.uniqueCode, faceVector);
-        if (retryVec.ok) {
+      // ভেক্টর থাকলে সরাসরি সার্ভারে পাঠিয়ে সংরক্ষণ নিশ্চিত করা (শুধু লোকাল স্টোরেজে সীমাবদ্ধ না রেখে)
+      if (Array.isArray(faceVector) && faceVector.length > 0 && newItem.uniqueCode) {
+        const vecUpload = await uploadVectorToServerGuaranteed(newItem.uniqueCode, faceVector);
+        if (vecUpload.ok) {
           newItem.hasFace = true;
+        } else {
+          Alert.alert(
+            'ভেক্টর সার্ভারে সেভ হয়নি',
+            `কার্ডটি সার্ভারে তৈরি হয়েছে (কোড: ${newItem.uniqueCode}), কিন্তু AI মুখের ভেক্টর সার্ভারে সংরক্ষণ করা যায়নি: ${vecUpload.message || 'নেটওয়ার্ক ত্রুটি'}। ইন্টারনেট ঠিক রেখে All Person List রিফ্রেশ করলে স্বয়ংক্রিয়ভাবে আপলোড হয়ে যাবে।`
+          );
         }
       }
 
+      // লোকাল স্টোরেজ ও অ্যাপ-তৈরি কার্ড তালিকায় ব্যাকআপ রাখা
       list.unshift(newItem);
       await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(list));
+
+      try {
+        const createdRaw = await AsyncStorage.getItem(CREATED_CARDS_STORAGE_KEY);
+        const createdList = createdRaw ? JSON.parse(createdRaw) : [];
+        const safeCreated = Array.isArray(createdList) ? createdList : [];
+        safeCreated.unshift({ ...newItem, createdLocally: true });
+        await AsyncStorage.setItem(CREATED_CARDS_STORAGE_KEY, JSON.stringify(safeCreated.slice(0, 2000)));
+      } catch (_) {}
 
       if (onNext) {
         onNext(newItem);
@@ -1239,5 +1295,5 @@ const styles = StyleSheet.create({
 
   btn: { backgroundColor: '#28a745', paddingVertical: 12, borderRadius: 8, alignItems: 'center', marginTop: 10, marginBottom: 10 },
   backBtn: { backgroundColor: '#6c757d', marginBottom: 30 },
-  btnText: { color: '#fff', fontSize: 16, fontWeight: 'bold' }
+  btnText: { color: '#fff', fontSize: 16, fontWeight: 'bold' },
 });
