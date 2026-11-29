@@ -11,6 +11,7 @@ import {
   ActivityIndicator,
   ScrollView,
   Share,
+  Platform,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as FileSystem from 'expo-file-system';
@@ -31,6 +32,8 @@ import {
 const PAGE_SIZE = 30;
 const EXPORT_FETCH_LIMIT = 100;
 const STORAGE_KEY = 'smart_cards_data';
+const SAF_PARENT_DIR_KEY = 'smart_service_saf_parent_dir';
+const EXPORT_FOLDER_NAME = 'Smart Service';
 const BACKUP_FORMAT_VERSION = '1.1';
 
 // লিগ্যাসি ও বর্তমান FileSystem API নিরাপদে লোড করা
@@ -264,7 +267,139 @@ export default function PersonListScreen({ onBack }) {
     );
   };
 
-  // সবগুলো ব্যক্তির তথ্য (প্রত্যেকটির ভেক্টরসহ) একসাথে ফাইলে ডাউনলোড ও সেভ করা
+  // ফোনের স্টোরেজে "Smart Service" নামে ফোল্ডার তৈরি করে তার ভেতরে JSON ফাইল সেভ করা
+  const saveJsonToSmartServiceFolder = async (fileName, jsonString) => {
+    const legacyFS = getLegacyFileSystem();
+    const SAF =
+      FileSystem.StorageAccessFramework ||
+      (legacyFS && legacyFS.StorageAccessFramework);
+
+    // ১. অ্যাপের অভ্যন্তরীণ ডকুমেন্ট ডিরেক্টরিতেও "Smart Service" ফোল্ডারে ব্যাকআপ রাখা
+    const internalBase = getWritableDirectory();
+    let internalFileUri = '';
+    if (internalBase) {
+      try {
+        const cleanBase = internalBase.endsWith('/') ? internalBase : `${internalBase}/`;
+        const internalFolderUri = `${cleanBase}${encodeURIComponent(EXPORT_FOLDER_NAME)}/`;
+        const mkDir = legacyFS.makeDirectoryAsync || FileSystem.makeDirectoryAsync;
+        if (typeof mkDir === 'function') {
+          await mkDir(internalFolderUri, { intermediates: true });
+        }
+        internalFileUri = `${internalFolderUri}${fileName}`;
+        const writeFn = legacyFS.writeAsStringAsync || FileSystem.writeAsStringAsync;
+        if (typeof writeFn === 'function') {
+          await writeFn(internalFileUri, jsonString, {
+            encoding: legacyFS.EncodingType ? legacyFS.EncodingType.UTF8 : 'utf8',
+          });
+        }
+      } catch (_) {
+        internalFileUri = '';
+      }
+    }
+
+    // ২. Android-এ দৃশ্যমান ফোনের স্টোরেজে (যেমন Download/Smart Service) ফোল্ডার তৈরি ও সেভ করা
+    if (Platform.OS === 'android' && SAF && typeof SAF.requestDirectoryPermissionsAsync === 'function') {
+      const writeToParentUri = async (parentUri) => {
+        const decodedParent = decodeURIComponent(parentUri);
+        let smartServiceFolderUri = '';
+
+        if (
+          decodedParent.endsWith(`/${EXPORT_FOLDER_NAME}`) ||
+          decodedParent.endsWith(`:${EXPORT_FOLDER_NAME}`)
+        ) {
+          smartServiceFolderUri = parentUri;
+        } else {
+          const children = await SAF.readDirectoryAsync(parentUri);
+          const existingFolder = (children || []).find((childUri) => {
+            try {
+              const decoded = decodeURIComponent(childUri);
+              return (
+                decoded.endsWith(`/${EXPORT_FOLDER_NAME}`) ||
+                decoded.endsWith(`:${EXPORT_FOLDER_NAME}`)
+              );
+            } catch (_) {
+              return false;
+            }
+          });
+
+          if (existingFolder) {
+            smartServiceFolderUri = existingFolder;
+          } else {
+            smartServiceFolderUri = await SAF.makeDirectoryAsync(parentUri, EXPORT_FOLDER_NAME);
+          }
+        }
+
+        const createdFileUri = await SAF.createFileAsync(
+          smartServiceFolderUri,
+          fileName,
+          'application/json'
+        );
+
+        const safWrite =
+          SAF.writeAsStringAsync ||
+          legacyFS.writeAsStringAsync ||
+          FileSystem.writeAsStringAsync;
+
+        await safWrite(createdFileUri, jsonString, {
+          encoding: legacyFS.EncodingType ? legacyFS.EncodingType.UTF8 : 'utf8',
+        });
+
+        return createdFileUri;
+      };
+
+      // আগে থেকে অনুমতি নেওয়া ফোল্ডার থাকলে সরাসরি সেখানেই "Smart Service" ফোল্ডার ব্যবহার করবে
+      const savedParentUri = await AsyncStorage.getItem(SAF_PARENT_DIR_KEY);
+      if (savedParentUri) {
+        try {
+          const savedUri = await writeToParentUri(savedParentUri);
+          return {
+            ok: true,
+            fileUri: savedUri,
+            locationLabel: `Download / ${EXPORT_FOLDER_NAME} / ${fileName}`,
+            usedPublicFolder: true,
+          };
+        } catch (_) {
+          // অনুমতি বাতিল হয়ে থাকলে নিচের ধাপে নতুন করে অনুমতি নেবে
+          await AsyncStorage.removeItem(SAF_PARENT_DIR_KEY);
+        }
+      }
+
+      // প্রথমবার ফোনের Download ফোল্ডারের অনুমতি নিয়ে তার ভেতরে "Smart Service" ফোল্ডার তৈরি করবে
+      let initialUri;
+      try {
+        if (typeof SAF.getUriForDirectoryInRoot === 'function') {
+          initialUri = SAF.getUriForDirectoryInRoot('Download');
+        }
+      } catch (_) {
+        initialUri = undefined;
+      }
+
+      const permission = await SAF.requestDirectoryPermissionsAsync(initialUri);
+      if (permission && permission.granted && permission.directoryUri) {
+        await AsyncStorage.setItem(SAF_PARENT_DIR_KEY, permission.directoryUri);
+        const savedUri = await writeToParentUri(permission.directoryUri);
+        return {
+          ok: true,
+          fileUri: savedUri,
+          locationLabel: `Download / ${EXPORT_FOLDER_NAME} / ${fileName}`,
+          usedPublicFolder: true,
+        };
+      }
+    }
+
+    if (internalFileUri) {
+      return {
+        ok: true,
+        fileUri: internalFileUri,
+        locationLabel: `${EXPORT_FOLDER_NAME} / ${fileName}`,
+        usedPublicFolder: false,
+      };
+    }
+
+    throw new Error('ডিভাইসে "Smart Service" ফোল্ডার তৈরি করে ফাইল সেভ করা যায়নি।');
+  };
+
+  // সবগুলো ব্যক্তির তথ্য (প্রত্যেকটির ভেক্টরসহ) একসাথে "Smart Service" ফোল্ডারে সেভ করা
   const handleExportAllPersons = async () => {
     if (exporting || importing) return;
     setExporting(true);
@@ -338,15 +473,10 @@ export default function PersonListScreen({ onBack }) {
 
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
       const fileName = `smart_service_persons_with_vectors_${timestamp}.json`;
-      const baseDir = getWritableDirectory();
 
-      if (!baseDir) {
-        throw new Error('ডিভাইসে ফাইল সেভ করার ডিরেক্টরি পাওয়া যায়নি।');
-      }
-
-      const fileUri = `${baseDir.endsWith('/') ? baseDir : `${baseDir}/`}${fileName}`;
       const backupPayload = {
         app: 'Smart Service',
+        folder: EXPORT_FOLDER_NAME,
         schemaVersion: BACKUP_FORMAT_VERSION,
         exportedAt: new Date().toISOString(),
         totalRecords: finalRecords.length,
@@ -354,18 +484,8 @@ export default function PersonListScreen({ onBack }) {
         persons: finalRecords,
       };
 
-      const legacyFS = getLegacyFileSystem();
       const jsonString = JSON.stringify(backupPayload, null, 2);
-
-      if (typeof legacyFS.writeAsStringAsync === 'function') {
-        await legacyFS.writeAsStringAsync(fileUri, jsonString, {
-          encoding: legacyFS.EncodingType ? legacyFS.EncodingType.UTF8 : 'utf8',
-        });
-      } else if (typeof FileSystem.writeAsStringAsync === 'function') {
-        await FileSystem.writeAsStringAsync(fileUri, jsonString);
-      } else {
-        throw new Error('ফাইল লেখার সুবিধা পাওয়া যায়নি।');
-      }
+      const saveOutcome = await saveJsonToSmartServiceFolder(fileName, jsonString);
 
       // লোকাল স্টোরেজেও ভেক্টরসহ ব্যাকআপের কপি রাখা
       await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(finalRecords.slice(0, 2000)));
@@ -373,16 +493,23 @@ export default function PersonListScreen({ onBack }) {
       if (!mountedRef.current) return;
 
       Alert.alert(
-        'ডাউনলোড সম্পন্ন',
-        `মোট ${finalRecords.length}টি তথ্য (ভেক্টরসহ: ${vectorsIncludedCount}টি) ফাইলে সেভ হয়েছে:\n${fileName}`,
+        'Smart Service ফোল্ডারে সেভ হয়েছে',
+        `ফোল্ডার: ${EXPORT_FOLDER_NAME}\nফাইল: ${fileName}\nমোট তথ্য: ${finalRecords.length}টি (ভেক্টরসহ: ${vectorsIncludedCount}টি)`,
         [
           {
-            text: 'ফাইল সেভ / শেয়ার করুন',
+            text: 'ফোল্ডার পরিবর্তন',
+            onPress: async () => {
+              await AsyncStorage.removeItem(SAF_PARENT_DIR_KEY);
+              Alert.alert('তথ্য', 'পরের বার ডাউনলোড চাপলে নতুন ফোল্ডার বাছাই করতে পারবেন।');
+            },
+          },
+          {
+            text: 'শেয়ার করুন',
             onPress: async () => {
               try {
                 await Share.share({
                   title: fileName,
-                  url: fileUri,
+                  url: saveOutcome.fileUri,
                   message: `Smart Service ব্যাকআপ ফাইল (${finalRecords.length} জন, ভেক্টরসহ ${vectorsIncludedCount} জন): ${fileName}`,
                 });
               } catch (_) {}
@@ -401,7 +528,7 @@ export default function PersonListScreen({ onBack }) {
     }
   };
 
-  // ডিভাইস থেকে ব্যাকআপ ফাইল ইমপোর্ট করে প্রত্যেকটির তথ্য ও ভেক্টর লোকাল স্টোরেজ ও সার্ভার/নতুন ডাটাবেজে সেভ করা
+  // ডিভাইসের "Smart Service" ফোল্ডার বা যেকোনো স্থান থেকে ব্যাকআপ ফাইল ইমপোর্ট করে সার্ভার/নতুন ডাটাবেজে সেভ করা
   const handleImportPersonsFromFile = async () => {
     if (importing || exporting) return;
 
@@ -698,12 +825,12 @@ export default function PersonListScreen({ onBack }) {
           autoCorrect={false}
         />
 
-        {/* সব তথ্য (ভেক্টরসহ) একসাথে ফাইলে ডাউনলোড বাটন */}
+        {/* সব তথ্য (ভেক্টরসহ) একসাথে "Smart Service" ফোল্ডারে ডাউনলোড বাটন */}
         <TouchableOpacity
           style={[styles.actionIconBtn, styles.downloadBtn, (exporting || importing) && { opacity: 0.5 }]}
           onPress={handleExportAllPersons}
           disabled={Boolean(exporting || importing)}
-          accessibilityLabel="সব তথ্য ডাউনলোড করুন"
+          accessibilityLabel="Smart Service ফোল্ডারে সব তথ্য ডাউনলোড করুন"
         >
           {exporting ? (
             <ActivityIndicator size="small" color="#fff" />
@@ -712,7 +839,7 @@ export default function PersonListScreen({ onBack }) {
           )}
         </TouchableOpacity>
 
-        {/* ফাইল থেকে সব তথ্য (ভেক্টরসহ) ইমপোর্ট বাটন */}
+        {/* "Smart Service" ফোল্ডার বা ফাইল থেকে সব তথ্য (ভেক্টরসহ) ইমপোর্ট বাটন */}
         <TouchableOpacity
           style={[styles.actionIconBtn, styles.importBtn, (importing || exporting) && { opacity: 0.5 }]}
           onPress={handleImportPersonsFromFile}
