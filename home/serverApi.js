@@ -158,6 +158,7 @@ export async function sendRegistrationToServer(item) {
       village: item.village, // এখন areaName-এর সমান (পুরোনো সার্ভার কোডের জন্য)
       upazila: item.upazila,
       district: item.district,
+      faceVector: item.faceVector || null,
       createdAt: item.createdAt, // কার্ড খোলার (নিবন্ধনের) তারিখ ও সময়
     };
 
@@ -263,6 +264,28 @@ export async function scanCardOnServer(code) {
   }
 }
 
+// ফেস ভেক্টর দিয়ে সার্ভারে কার্ড খোঁজা ও স্ক্যান চিহ্ন বসানো
+export async function searchFaceOnServer(faceVector) {
+  try {
+    const res = await authedFetch(`${API.cards()}/face-search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ faceVector }),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (res.ok) {
+      if (json.match && json.card && json.card.scannedAt) {
+        await mirrorScanLocally(json.card.scannedAt, json.card.uniqueCode);
+      }
+      return { ok: true, ...json };
+    }
+    return { ok: false, status: res.status, message: json.error || 'মুখ যাচাই করা যায়নি।' };
+  } catch (error) {
+    console.error('searchFaceOnServer error:', error);
+    return { ok: false, status: 0, message: NETWORK_ERROR_MESSAGE };
+  }
+}
+
 // স্ক্যানের অগ্রগতি: { ok: true, total, scanned }
 export async function fetchScanSummary() {
   try {
@@ -275,7 +298,7 @@ export async function fetchScanSummary() {
   }
 }
 
-// নতুন দফা শুরু (রিস্টার্ট): সব কার্ডের স্ক্যান চিহ্ন মুছে আবার সবাইকে স্ক্যান করা যাবে (সার্ভারে শুধু admin পারে)
+// নতুন দফা শুরু (রিস্টার্ট): সব কার্ডের স্ক্যান চিহ্ন মুছে আবার সবাইকে স্ক্যান করা যাবে
 // সফল হলে ফোনের পারসন লিস্টের স্ক্যান চিহ্নও মুছে যায়। সফল হলে: { ok: true, cleared }
 export async function resetAllScansOnServer() {
   try {
@@ -303,7 +326,8 @@ export async function getAuthToken() {
 // সফল হলে: { ok: true, items, total, page, limit }   ব্যর্থ হলে: { ok: false, status, message }
 export async function fetchCardsFromServer({ page = 1, limit = 30, q = '' } = {}) {
   try {
-    const query = `page=${page}&limit=${limit}${q ? `&q=${encodeURIComponent(q)}` : ''}`;
+    const cleanQ = String(q || '').trim();
+    const query = `page=${page}&limit=${limit}${cleanQ ? `&q=${encodeURIComponent(cleanQ)}` : ''}`;
     const res = await authedFetch(`${API.cards()}?${query}`);
     const json = await res.json().catch(() => ({}));
 
@@ -323,7 +347,22 @@ export async function fetchCardsFromServer({ page = 1, limit = 30, q = '' } = {}
   }
 }
 
-// সার্ভার থেকে কার্ড মুছে ফেলা (সার্ভারে শুধু admin পারে; তথ্য ও ইতিহাস সার্ভারে থেকে যায়, "মুছে ফেলা" চিহ্ন বসে)
+// নির্দিষ্ট কিউআর কোডের একটি কার্ড সার্ভার থেকে আনা
+export async function fetchCardByCode(uniqueCode) {
+  try {
+    const res = await authedFetch(API.card(uniqueCode));
+    const json = await res.json().catch(() => ({}));
+    if (res.ok && json.card) {
+      return { ok: true, card: json.card };
+    }
+    return { ok: false, status: res.status, message: json.error || 'কার্ড পাওয়া যায়নি।' };
+  } catch (error) {
+    console.error('fetchCardByCode error:', error);
+    return { ok: false, status: 0, message: NETWORK_ERROR_MESSAGE };
+  }
+}
+
+// সার্ভার থেকে কার্ড মুছে ফেলা
 export async function deleteCardOnServer(uniqueCode) {
   try {
     const res = await authedFetch(API.card(uniqueCode), { method: 'DELETE' });
@@ -334,4 +373,4 @@ export async function deleteCardOnServer(uniqueCode) {
     console.error('deleteCardOnServer error:', error);
     return { ok: false, status: 0, message: NETWORK_ERROR_MESSAGE };
   }
-}
+  }
