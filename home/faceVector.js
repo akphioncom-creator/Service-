@@ -311,8 +311,8 @@ async function resolveLocalModelFileUri(logger, report) {
 
         const dlResult = await withTimeout(
           downloadResumable.downloadAsync(),
-          25000,
-          `সোর্স ${i + 1} থেকে ডাউনলোড ২৫ সেকেন্ডে শেষ হয়নি (নেটওয়ার্ক ধীর)।`
+          30000,
+          `সোর্স ${i + 1} থেকে ডাউনলোড ৩০ সেকেন্ডে শেষ হয়নি (নেটওয়ার্ক ধীর)।`
         );
 
         if (dlResult && dlResult.uri) {
@@ -338,8 +338,8 @@ async function resolveLocalModelFileUri(logger, report) {
       try {
         await withTimeout(
           FileSystem.File.downloadFileAsync(url, targetFile, { idempotent: true }),
-          25000,
-          `সোর্স ${i + 1} থেকে ডাউনলোড ২৫ সেকেন্ডে শেষ হয়নি।`
+          30000,
+          `সোর্স ${i + 1} থেকে ডাউনলোড ৩০ সেকেন্ডে শেষ হয়নি।`
         );
         logger.log('MODEL_MODERN_DL_VERIFY', `exists=${targetFile.exists}, size=${targetFile.size || 0}`);
         if (targetFile.exists && targetFile.size > 1000000) {
@@ -422,7 +422,10 @@ async function getMobileFaceNetModel(logger, report) {
           if (tfliteModule && typeof tfliteModule.createModel === 'function') {
             const model = await tfliteModule.createModel(modelBuffer, []);
             if (model) {
-              logger.log('TFLITE_CREATE_MODEL_OK_NITRO', 'Nitro TfliteModule দিয়ে মডেল তৈরি সম্পন্ন');
+              logger.log(
+                'TFLITE_CREATE_MODEL_OK_NITRO',
+                `Nitro TfliteModule দিয়ে মডেল তৈরি সম্পন্ন | inputs=${JSON.stringify(model.inputs || [])}`
+              );
               cachedTfliteModel = model;
               return model;
             }
@@ -443,6 +446,19 @@ async function getMobileFaceNetModel(logger, report) {
     });
   }
   return modelLoadPromise;
+}
+
+// ব্যাকগ্রাউন্ডে মডেল প্রি-লোড (Warm-up) করার ঐচ্ছিক ফাংশন
+export async function preloadFaceModel() {
+  const logger = createStepLogger('WARMUP');
+  try {
+    await getMobileFaceNetModel(logger, () => {});
+    logger.log('WARMUP_DONE', `মোট সময়: ${logger.getTotalMs()}ms`);
+  } catch (e) {
+    logger.warn('WARMUP_SKIPPED', e.message);
+  } finally {
+    logger.stop();
+  }
 }
 
 // ছবির আসল পিক্সেল মাপ (width, height) জানা
@@ -850,6 +866,23 @@ function buildMobileFaceNetInputTensor(decoded) {
   return tensor;
 }
 
+// TFLite মডেলের আউটপুট (ArrayBuffer বা TypedArray) থেকে সাধারণ JS নাম্বার অ্যারে বের করা
+function extractFloatArrayFromModelOutput(firstOutput) {
+  if (!firstOutput) return [];
+  if (firstOutput instanceof ArrayBuffer) {
+    return Array.from(new Float32Array(firstOutput));
+  }
+  if (ArrayBuffer.isView(firstOutput)) {
+    const count = Math.floor(firstOutput.byteLength / 4);
+    const view = new Float32Array(firstOutput.buffer, firstOutput.byteOffset, count);
+    return Array.from(view);
+  }
+  if (Array.isArray(firstOutput)) {
+    return firstOutput;
+  }
+  return [];
+}
+
 /**
  * ছবির URI থেকে অন-ডিভাইস AI মডেল (ML Kit Face Detection + MobileFaceNet TFLite) চালিয়ে
  * ১২৮-মাত্রার বায়োমেট্রিক ফেস ভেক্টর বের করে এবং প্রতিটি ধাপের লগ টার্মিনালে পাঠায়।
@@ -970,7 +1003,7 @@ export async function extractFaceVectorFromImage(imageUri, onProgress) {
     );
     logger.log('STEP_2_CROP_DONE', `croppedUri=${croppedFace.uri}`);
 
-    // ধাপ ৩: 112x112 ক্রপ করা মুখের পিক্সেল থেকে Float32 টেনসর তৈরি
+    // ধাপ ৩: 112x112 ক্রপ করা মুখের পিক্সেল থেকে Float32 টেনসর এবং তার ArrayBuffer তৈরি
     report('৩/৪: মুখের পিক্সেল ডেটা তৈরি হচ্ছে...');
     logger.log('STEP_3_READ_JPEG_START', 'ক্রপ করা ছবির বাইট পড়া হচ্ছে...');
     const bytes = await readSmallImageBytes(croppedFace.uri);
@@ -990,24 +1023,30 @@ export async function extractFaceVectorFromImage(imageUri, onProgress) {
     logger.log('STEP_3_DECODE_JPEG_DONE', `ডিকোড সম্পন্ন: ${decoded.width}x${decoded.height}`);
 
     const inputTensor = buildMobileFaceNetInputTensor(decoded);
-    logger.log('STEP_3_TENSOR_READY', `Float32Array টেনসর দৈর্ঘ্য: ${inputTensor.length}`);
+    const inputArrayBuffer = inputTensor.buffer;
+    logger.log(
+      'STEP_3_TENSOR_READY',
+      `Float32Array দৈর্ঘ্য: ${inputTensor.length}, ArrayBuffer byteLength: ${inputArrayBuffer.byteLength}`
+    );
 
     // ধাপ ৪: MobileFaceNet TFLite মডেল লোড ও ১২৮-মাত্রার বায়োমেট্রিক ভেক্টর বের করা
     report('৪/৪: AI মডেল চালিয়ে ভেক্টর বের করা হচ্ছে...');
     const model = await getMobileFaceNetModel(logger, report);
 
-    logger.log('STEP_4_MODEL_RUN_START', 'model.run([inputTensor]) ইনফারেন্স শুরু...');
+    logger.log('STEP_4_MODEL_RUN_START', `model.run([ArrayBuffer(${inputArrayBuffer.byteLength} bytes)]) শুরু...`);
     const outputs = await withTimeout(
-      model.run([inputTensor]),
+      Promise.resolve().then(() => model.run([inputArrayBuffer])),
       10000,
       'AI ভেক্টর তৈরিতে ১০ সেকেন্ডের বেশি সময় লাগছে।'
     );
+
+    const rawEmbedding = extractFloatArrayFromModelOutput(outputs && outputs[0]);
     logger.log(
       'STEP_4_MODEL_RUN_DONE',
-      `আউটপুট সংখ্যা: ${outputs ? outputs.length : 0}, ভেক্টর মাত্রা: ${outputs && outputs[0] ? outputs[0].length : 0}`
+      `আউটপুট সংখ্যা: ${outputs ? outputs.length : 0}, ভেক্টর মাত্রা: ${rawEmbedding.length}`
     );
 
-    if (!outputs || !outputs[0] || outputs[0].length === 0) {
+    if (rawEmbedding.length === 0) {
       logger.stop();
       return {
         ok: false,
@@ -1016,7 +1055,6 @@ export async function extractFaceVectorFromImage(imageUri, onProgress) {
       };
     }
 
-    const rawEmbedding = Array.from(outputs[0]);
     const normalized = normalizeVector(rawEmbedding);
 
     if (!normalized) {
