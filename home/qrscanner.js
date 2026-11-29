@@ -105,6 +105,7 @@ export default function QRScannerScreen({ onBack }) {
 
   // ছবি থেকে অন-ডিভাইস AI দিয়ে মুখের ভেক্টর বের করে সার্ভারে থাকা ভেক্টরগুলোর সাথে মিলিয়ে দেখা
   const verifyFaceImageUri = async (faceImageUri) => {
+    console.log(`[QRScanner] Face ভেরিফিকেশন শুরু হচ্ছে: ${faceImageUri}`);
     setIsFaceProcessing(true);
     setSelectedImage(faceImageUri);
     setScanResult(null);
@@ -112,7 +113,11 @@ export default function QRScannerScreen({ onBack }) {
     setScannedData('AI দিয়ে মুখ শনাক্ত ও বায়োমেট্রিক ভেক্টর তৈরি হচ্ছে...');
 
     try {
-      const extracted = await extractFaceVectorFromImage(faceImageUri);
+      const extracted = await extractFaceVectorFromImage(faceImageUri, (progressText) => {
+        if (progressText) {
+          setScannedData(progressText);
+        }
+      });
       if (!extracted.ok || !extracted.vector) {
         setScannedData(extracted.message || 'ছবিতে স্পষ্ট মুখ পাওয়া যায়নি। আবার চেষ্টা করুন।');
         setIsFaceProcessing(false);
@@ -120,8 +125,11 @@ export default function QRScannerScreen({ onBack }) {
       }
 
       setLastExtractedVector(extracted.vector);
+      const tServer = Date.now();
+      console.log('[QRScanner] ভেক্টর প্রস্তুত, এখন সার্ভারে searchFaceOnServer কল হচ্ছে...');
       setScannedData('সার্ভারে থাকা ভেক্টরগুলোর সাথে মিলিয়ে দেখা হচ্ছে...');
       const result = await searchFaceOnServer(extracted.vector);
+      console.log(`[QRScanner] searchFaceOnServer সম্পন্ন (+${Date.now() - tServer}ms): ok=${result.ok}, similarity=${result.similarityPercent}`);
 
       if (!result.ok) {
         setScannedData('ত্রুটি: ' + result.message);
@@ -213,10 +221,14 @@ export default function QRScannerScreen({ onBack }) {
 
     setIsFaceProcessing(true);
     setScannedData('ছবি তোলা হচ্ছে...');
+    const t0 = Date.now();
+    console.log('[QRScanner] Face ক্যামেরা শাটার চাপানো হয়েছে...');
     try {
       const photo = await cameraRef.current.takePictureAsync({ quality: 0.9 });
+      console.log(`[QRScanner] takePictureAsync সম্পন্ন (+${Date.now() - t0}ms)`);
       if (photo && photo.uri) {
         const size = await getImageSize(photo.uri);
+        console.log(`[QRScanner] ছবির মাপ: ${size.w}x${size.h}, অফস্ক্রিন ক্রপ শুরু হচ্ছে...`);
         cropDoneRef.current = false;
         setCropJob({ uri: photo.uri, w: size.w, h: size.h });
         return;
@@ -235,8 +247,11 @@ export default function QRScannerScreen({ onBack }) {
     cropDoneRef.current = true;
 
     setTimeout(async () => {
+      const t0 = Date.now();
+      console.log('[QRScanner] captureRef দিয়ে স্কয়ার ক্রপ শুরু হচ্ছে...');
       try {
         const croppedUri = await captureRef(cropRef, { format: 'jpg', quality: 0.9 });
+        console.log(`[QRScanner] captureRef ক্রপ সম্পন্ন (+${Date.now() - t0}ms)`);
         setCropJob(null);
         await verifyFaceImageUri(croppedUri);
       } catch (error) {
