@@ -331,7 +331,7 @@ export async function reportCardEvent(uniqueCode, action) {
   }
 }
 
-// ---------- অনুদানের কার্ড স্ক্যান ----------
+// ---------- অনুদানের কার্ড স্ক্যান ও দফা ব্যবস্থাপনা ----------
 
 // পারসন লিস্ট ও কিউআর স্ক্যানারের সাথে একই স্টোরেজ কী (ফোনে থাকা নিজস্ব তালিকা)
 const PERSON_LIST_KEY = 'persistent_numbers_data';
@@ -349,9 +349,11 @@ async function mirrorScanLocally(scannedAt, code) {
       if (code && String(person.uniqueCode) !== String(code)) return;
       if (scannedAt) {
         person.scanned = true;
+        person.isScanned = true;
         person.scannedAt = scannedAt;
       } else {
         delete person.scanned;
+        delete person.isScanned;
         delete person.scannedAt;
       }
       changed = true;
@@ -364,13 +366,11 @@ async function mirrorScanLocally(scannedAt, code) {
 
 // কিউআর কোড সার্ভারে যাচাই ও "স্ক্যান হয়েছে" চিহ্ন বসানো
 // সার্ভারের উত্তর পেলে: { ok: true, status: 'success' | 'duplicate' | 'notfound', card?, summary? }
-// সার্ভারে যোগাযোগ না হলে বা অন্য ত্রুটি হলে: { ok: false, message }  (এটাকে "নিবন্ধিত নয়" ধরা যাবে না)
 export async function scanCardOnServer(code) {
   try {
     const res = await authedFetch(API.cardScan(code), { method: 'POST' });
     const json = await res.json().catch(() => ({}));
 
-    // শুধু সার্ভার নিজে 'status' দিলেই সেটা আসল ফলাফল; ঠিকানা না পাওয়ার (পুরোনো সার্ভার) 404 ও এখানে আসবে না
     if (json && ['success', 'duplicate', 'notfound'].includes(json.status)) {
       if (json.card && json.card.scannedAt && json.status !== 'notfound') {
         await mirrorScanLocally(json.card.scannedAt, code);
@@ -410,27 +410,86 @@ export async function searchFaceOnServer(faceVector) {
   }
 }
 
-// স্ক্যানের অগ্রগতি: { ok: true, total, scanned }
+// স্ক্যানের অগ্রগতি: { ok: true, total, scanned, unscanned, currentRound }
 export async function fetchScanSummary() {
   try {
     const res = await authedFetch(API.scansSummary());
     const json = await res.json().catch(() => ({}));
-    if (res.ok) return { ok: true, total: json.total || 0, scanned: json.scanned || 0 };
+    if (res.ok) {
+      const total = json.total || 0;
+      const scanned = json.scanned || 0;
+      const unscanned =
+        json.unscanned !== undefined ? json.unscanned : Math.max(0, total - scanned);
+      return {
+        ok: true,
+        total,
+        scanned,
+        unscanned,
+        currentRound: json.currentRound || 1,
+      };
+    }
     return { ok: false, status: res.status, message: json.error || 'অগ্রগতি আনা যায়নি।' };
   } catch (error) {
     return { ok: false, status: 0, message: NETWORK_ERROR_MESSAGE };
   }
 }
 
-// নতুন দফা শুরু (রিস্টার্ট): সব কার্ডের স্ক্যান চিহ্ন মুছে আবার সবাইকে স্ক্যান করা যাবে
-// সফল হলে ফোনের পারসন লিস্টের স্ক্যান চিহ্নও মুছে যায়। সফল হলে: { ok: true, cleared }
+// কোন কার্ডগুলো স্ক্যান করা হয়েছে এবং কোনগুলো স্ক্যান করা হয়নি তার আলাদা তালিকা সার্ভার থেকে আনা
+export async function fetchServerScanLists() {
+  try {
+    const url =
+      typeof API.scansLists === 'function' ? API.scansLists() : `${API.cards()}/scans/lists`;
+    const res = await authedFetch(url);
+    const json = await res.json().catch(() => ({}));
+    if (res.ok) {
+      return {
+        ok: true,
+        summary: json.summary || { total: 0, scanned: 0, unscanned: 0, currentRound: 1 },
+        scanned: Array.isArray(json.scanned) ? json.scanned : [],
+        unscanned: Array.isArray(json.unscanned) ? json.unscanned : [],
+      };
+    }
+    return { ok: false, status: res.status, message: json.error || 'স্ক্যান তালিকা আনা যায়নি।' };
+  } catch (error) {
+    console.error('fetchServerScanLists error:', error);
+    return { ok: false, status: 0, message: NETWORK_ERROR_MESSAGE };
+  }
+}
+
+// রিসেট দেওয়ার পর সার্ভারে সংরক্ষিত আগের দফাগুলোর সম্পূর্ণ তথ্য আনা
+export async function fetchScanRoundsHistory() {
+  try {
+    const url =
+      typeof API.scansRounds === 'function' ? API.scansRounds() : `${API.cards()}/scans/rounds`;
+    const res = await authedFetch(url);
+    const json = await res.json().catch(() => ({}));
+    if (res.ok) {
+      return {
+        ok: true,
+        currentRound: json.currentRound || 1,
+        rounds: Array.isArray(json.rounds) ? json.rounds : [],
+      };
+    }
+    return { ok: false, status: res.status, message: json.error || 'আগের দফার তথ্য আনা যায়নি।' };
+  } catch (error) {
+    console.error('fetchScanRoundsHistory error:', error);
+    return { ok: false, status: 0, message: NETWORK_ERROR_MESSAGE };
+  }
+}
+
+// নতুন দফা শুরু (রিস্টার্ট): আগের দফার তথ্য সার্ভারে সংরক্ষণ করে সব কার্ডের স্ক্যান চিহ্ন মুছে স্বাভাবিক করা
 export async function resetAllScansOnServer() {
   try {
     const res = await authedFetch(API.scansReset(), { method: 'POST' });
     const json = await res.json().catch(() => ({}));
     if (res.ok) {
       await mirrorScanLocally(null, null);
-      return { ok: true, cleared: json.cleared || 0 };
+      return {
+        ok: true,
+        cleared: json.cleared || 0,
+        archivedRound: json.archivedRound || null,
+        summary: json.summary || null,
+      };
     }
     return { ok: false, status: res.status, message: json.error || 'রিস্টার্ট করা যায়নি।' };
   } catch (error) {
@@ -446,12 +505,19 @@ export async function getAuthToken() {
   return getToken();
 }
 
-// সার্ভার থেকে কার্ডের তালিকা আনা (পাতা ধরে, চাইলে খুঁজে)
-// সফল হলে: { ok: true, items, total, page, limit }   ব্যর্থ হলে: { ok: false, status, message }
-export async function fetchCardsFromServer({ page = 1, limit = 30, q = '' } = {}) {
+// সার্ভার থেকে কার্ডের তালিকা আনা (পাতা ধরে, চাইলে খুঁজে ও scanStatus = 'all' | 'scanned' | 'unscanned' ফিল্টার দিয়ে)
+export async function fetchCardsFromServer({
+  page = 1,
+  limit = 30,
+  q = '',
+  scanStatus = 'all',
+} = {}) {
   try {
     const cleanQ = String(q || '').trim();
-    const query = `page=${page}&limit=${limit}${cleanQ ? `&q=${encodeURIComponent(cleanQ)}` : ''}`;
+    const cleanStatus = String(scanStatus || 'all').trim();
+    const query = `page=${page}&limit=${limit}${cleanQ ? `&q=${encodeURIComponent(cleanQ)}` : ''}${
+      cleanStatus && cleanStatus !== 'all' ? `&scanStatus=${encodeURIComponent(cleanStatus)}` : ''
+    }`;
     const res = await authedFetch(`${API.cards()}?${query}`);
     const json = await res.json().catch(() => ({}));
 
@@ -462,6 +528,7 @@ export async function fetchCardsFromServer({ page = 1, limit = 30, q = '' } = {}
         total: json.total || 0,
         page: json.page || page,
         limit: json.limit || limit,
+        summary: json.summary || null,
       };
     }
     return { ok: false, status: res.status, message: json.error || 'তালিকা আনা যায়নি।' };
