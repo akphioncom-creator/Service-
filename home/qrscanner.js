@@ -24,8 +24,8 @@ const FACE_IDLE_MESSAGE = 'ফ্রেমের ভেতরে মুখ র�
 const RETRY_DELAY_MS = 2500;
 const CROP_DP = 480;
 const STORAGE_KEY = 'smart_cards_data';
-const FACE_MATCH_THRESHOLD = 65; // ৬৫% বা তার বেশি মিললে নিবন্ধিত ব্যক্তি হিসেবে শনাক্ত হবে
-const FACE_PARTIAL_THRESHOLD = 55; // ৫৫% থেকে ৬৪.৯% পর্যন্ত আংশিক মিল
+const FACE_MATCH_THRESHOLD = 55; // ৫৫% বা তার বেশি মিললে নিবন্ধিত ব্যক্তি হিসেবে ভেরিফাই হবে
+const FACE_PARTIAL_THRESHOLD = 45; // ৪৫% থেকে ৫৪.৯% পর্যন্ত আংশিক মিল
 
 // ক্যামেরা ঘুরানোর জন্য শুধুমাত্র রোটেশন আইকন (কোনো লেখা ছাড়া)
 function RotateIcon({ size = 22, color = '#fff' }) {
@@ -496,7 +496,7 @@ export default function QRScannerScreen({ onBack }) {
         return;
       }
 
-      // ৬৫% বা তার বেশি মিললে নিবন্ধিত ব্যক্তি হিসেবে শনাক্ত হবে এবং স্ক্যান রেকর্ড হবে
+      // ৫৫% বা তার বেশি মিললে নিবন্ধিত ব্যক্তি হিসেবে ভেরিফাই হবে এবং স্ক্যান রেকর্ড হবে
       if (
         (result.match && similarity >= FACE_MATCH_THRESHOLD && result.card) ||
         (similarity >= FACE_MATCH_THRESHOLD && result.card)
