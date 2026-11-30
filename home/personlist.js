@@ -12,6 +12,7 @@ import {
   ScrollView,
   Share,
   Platform,
+  Modal,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as FileSystem from 'expo-file-system';
@@ -23,6 +24,7 @@ import {
   getAuthToken,
   resetAllScansOnServer,
   fetchScanSummary,
+  fetchScanRoundsHistory,
   sendRegistrationToServer,
   saveFaceVectorOnServer,
 } from './serverApi';
@@ -32,6 +34,7 @@ import {
 const PAGE_SIZE = 30;
 const EXPORT_FETCH_LIMIT = 100;
 const STORAGE_KEY = 'smart_cards_data';
+const PERSON_LIST_KEY = 'persistent_numbers_data';
 const SAF_PARENT_DIR_KEY = 'smart_service_saf_parent_dir';
 const EXPORT_FOLDER_NAME = 'Smart Service';
 const BACKUP_FORMAT_VERSION = '1.1';
@@ -154,6 +157,31 @@ function normalizePortableRecord(raw, fallbackVector = null) {
   };
 }
 
+// ফোনের লোকাল স্টোরেজ (smart_cards_data ও persistent_numbers_data) থেকে সব স্ক্যান চিহ্ন মুছে স্বাভাবিক করা
+async function clearAllLocalScanStatuses() {
+  const keys = [STORAGE_KEY, PERSON_LIST_KEY];
+  for (let k = 0; k < keys.length; k += 1) {
+    const key = keys[k];
+    try {
+      const raw = await AsyncStorage.getItem(key);
+      if (!raw) continue;
+      const list = JSON.parse(raw);
+      if (!Array.isArray(list)) continue;
+      const resetList = list.map((item) => {
+        if (!item || typeof item !== 'object') return item;
+        const copy = { ...item };
+        delete copy.scanned;
+        copy.isScanned = false;
+        copy.scanStatus = 'unscanned';
+        copy.scannedAt = null;
+        delete copy.scanned_at;
+        return copy;
+      });
+      await AsyncStorage.setItem(key, JSON.stringify(resetList));
+    } catch (_) {}
+  }
+}
+
 // পেশা ও সামাজিক অবস্থা বাছাইয়ের ছোট বাটন
 function FilterChip({ label, active, onPress }) {
   return (
@@ -189,6 +217,19 @@ export default function PersonListScreen({ onBack }) {
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
 
+  // সার্ভারের স্ক্যান সারাংশ (মোট, স্ক্যান হয়েছে, বাকি আছে, বর্তমান দফা)
+  const [scanSummary, setScanSummary] = useState({
+    total: 0,
+    scanned: 0,
+    unscanned: 0,
+    currentRound: 1,
+  });
+
+  // রিসেটের পর সার্ভারে সংরক্ষিত আগের দফাগুলোর ইতিহাস দেখার মডাল
+  const [showRoundsModal, setShowRoundsModal] = useState(false);
+  const [loadingRounds, setLoadingRounds] = useState(false);
+  const [roundsHistory, setRoundsHistory] = useState([]);
+
   const mountedRef = useRef(true);
   const requestIdRef = useRef(0); // দ্রুত সার্চ করলে পুরনো উত্তর যেন নতুনটাকে ঢেকে না দেয়
   const syncedVectorCodesRef = useRef(new Set()); // একই সেশনে একই কার্ডের ভেক্টর বারবার সিঙ্ক ঠেকাতে
@@ -198,6 +239,23 @@ export default function PersonListScreen({ onBack }) {
     return () => {
       mountedRef.current = false;
     };
+  }, []);
+
+  // সার্ভার থেকে স্ক্যান সারাংশ রিফ্রেশ করা
+  const refreshServerSummary = useCallback(async () => {
+    const sumRes = await fetchScanSummary();
+    if (mountedRef.current && sumRes.ok) {
+      setScanSummary({
+        total: sumRes.total || 0,
+        scanned: sumRes.scanned || 0,
+        unscanned:
+          sumRes.unscanned !== undefined
+            ? sumRes.unscanned
+            : Math.max(0, (sumRes.total || 0) - (sumRes.scanned || 0)),
+        currentRound: sumRes.currentRound || 1,
+      });
+    }
+    return sumRes;
   }, []);
 
   // সার্ভার থেকে আসা কার্ডগুলোর সাথে ফোনের লোকাল ভেক্টর মিলিয়ে দেখা এবং সার্ভারে ভেক্টর না থাকলে স্বয়ংক্রিয়ভাবে আপলোড করা
@@ -273,14 +331,26 @@ export default function PersonListScreen({ onBack }) {
 
   // সার্ভার থেকে একটি পাতা আনা। mode: 'initial' (নতুন করে) | 'more' (আরও) | 'refresh' (টেনে রিফ্রেশ)
   const loadPage = useCallback(
-    async (pageNum, query, mode) => {
+    async (pageNum, query, mode, activeScanFilter = scanFilter) => {
       const reqId = ++requestIdRef.current;
       if (mode === 'more') setLoadingMore(true);
       else if (mode === 'refresh') setRefreshing(true);
       else setLoading(true);
       setError('');
 
-      const result = await fetchCardsFromServer({ page: pageNum, limit: PAGE_SIZE, q: query });
+      const serverScanStatus =
+        activeScanFilter === 'scanned'
+          ? 'scanned'
+          : activeScanFilter === 'notScanned'
+          ? 'unscanned'
+          : 'all';
+
+      const result = await fetchCardsFromServer({
+        page: pageNum,
+        limit: PAGE_SIZE,
+        q: query,
+        scanStatus: serverScanStatus,
+      });
       if (!mountedRef.current || reqId !== requestIdRef.current) return;
 
       if (result.ok) {
@@ -291,6 +361,20 @@ export default function PersonListScreen({ onBack }) {
         if (!mountedRef.current || reqId !== requestIdRef.current) return;
 
         if (tk) setToken(tk);
+
+        if (result.summary) {
+          setScanSummary({
+            total: result.summary.total || 0,
+            scanned: result.summary.scanned || 0,
+            unscanned:
+              result.summary.unscanned !== undefined
+                ? result.summary.unscanned
+                : Math.max(0, (result.summary.total || 0) - (result.summary.scanned || 0)),
+            currentRound: result.summary.currentRound || 1,
+          });
+        } else {
+          refreshServerSummary();
+        }
 
         setItems((prev) =>
           mode === 'more'
@@ -307,7 +391,7 @@ export default function PersonListScreen({ onBack }) {
       setLoadingMore(false);
       setRefreshing(false);
     },
-    [enrichAndSyncLocalVectors]
+    [enrichAndSyncLocalVectors, refreshServerSummary, scanFilter]
   );
 
   // টাইপ থামার ০.৪ সেকেন্ড পর সার্ভারে খোঁজা হবে (প্রতিটি অক্ষরে নয়)
@@ -317,19 +401,19 @@ export default function PersonListScreen({ onBack }) {
   }, [searchQuery]);
 
   useEffect(() => {
-    loadPage(1, debouncedQuery, 'initial');
-  }, [debouncedQuery, loadPage]);
+    loadPage(1, debouncedQuery, 'initial', scanFilter);
+  }, [debouncedQuery, scanFilter, loadPage]);
 
   const handleEndReached = () => {
     if (loading || loadingMore || refreshing || error) return;
     if (items.length >= total) return;
-    loadPage(page + 1, debouncedQuery, 'more');
+    loadPage(page + 1, debouncedQuery, 'more', scanFilter);
   };
 
   // কিবোর্ডের সার্চ (🔍) বাটনে চাপ দিলে ০.৪ সেকেন্ড অপেক্ষা না করে সাথে সাথে খোঁজা হবে
   const handleSubmitSearch = () => {
     const q = searchQuery.trim();
-    if (q === debouncedQuery) loadPage(1, q, 'initial');
+    if (q === debouncedQuery) loadPage(1, q, 'initial', scanFilter);
     else setDebouncedQuery(q);
   };
 
@@ -774,7 +858,7 @@ export default function PersonListScreen({ onBack }) {
 
       if (!mountedRef.current) return;
 
-      await loadPage(1, debouncedQuery, 'refresh');
+      await loadPage(1, debouncedQuery, 'refresh', scanFilter);
 
       Alert.alert(
         'ইমপোর্ট সম্পন্ন',
@@ -787,6 +871,25 @@ export default function PersonListScreen({ onBack }) {
       }
     } finally {
       if (mountedRef.current) setImporting(false);
+    }
+  };
+
+  // রিসেট দেওয়ার পর সার্ভারে সংরক্ষিত আগের দফাগুলোর ইতিহাস খুলে দেখা
+  const openRoundsHistory = async () => {
+    setShowRoundsModal(true);
+    setLoadingRounds(true);
+    try {
+      if (typeof fetchScanRoundsHistory === 'function') {
+        const res = await fetchScanRoundsHistory();
+        if (mountedRef.current && res.ok) {
+          setRoundsHistory(Array.isArray(res.rounds) ? res.rounds : []);
+        } else if (mountedRef.current) {
+          Alert.alert('তথ্য', res.message || 'আগের দফার ইতিহাস আনা যায়নি।');
+        }
+      }
+    } catch (_) {
+    } finally {
+      if (mountedRef.current) setLoadingRounds(false);
     }
   };
 
@@ -818,8 +921,21 @@ export default function PersonListScreen({ onBack }) {
     if (loading || loadingMore || refreshing || error) return;
     if (items.length >= total) return;
     if (visibleItems.length >= PAGE_SIZE) return;
-    loadPage(page + 1, debouncedQuery, 'more');
-  }, [isFiltering, loading, loadingMore, refreshing, error, items.length, total, visibleItems.length, page, debouncedQuery, loadPage]);
+    loadPage(page + 1, debouncedQuery, 'more', scanFilter);
+  }, [
+    isFiltering,
+    loading,
+    loadingMore,
+    refreshing,
+    error,
+    items.length,
+    total,
+    visibleItems.length,
+    page,
+    debouncedQuery,
+    scanFilter,
+    loadPage,
+  ]);
 
   // সার্ভার থেকে নির্দিষ্ট ব্যক্তির তথ্য মুছে ফেলা
   const deleteItem = async (item) => {
@@ -833,6 +949,7 @@ export default function PersonListScreen({ onBack }) {
     }
     setItems((prev) => prev.filter((r) => r.uniqueCode !== item.uniqueCode));
     setTotal((prev) => Math.max(0, prev - 1));
+    refreshServerSummary();
 
     try {
       const rawStored = await AsyncStorage.getItem(STORAGE_KEY);
@@ -846,7 +963,7 @@ export default function PersonListScreen({ onBack }) {
     } catch (_) {}
   };
 
-  // রিস্টার্ট
+  // রিস্টার্ট: আগে সার্ভারে আগের দফার তথ্য সংরক্ষণ ও সব কার্ড রিসেট নিশ্চিত করে তারপর ফোনের তালিকা ও ক্যাশ স্বাভাবিক করা
   const restartAll = async () => {
     if (restarting) return;
     setRestarting(true);
@@ -857,18 +974,56 @@ export default function PersonListScreen({ onBack }) {
       if (!result.ok) {
         Alert.alert(
           'রিস্টার্ট হয়নি',
-          result.status === 403 ? 'শুধু অ্যাডমিন রিস্টার্ট করতে পারে।' : result.message
+          result.status === 403
+            ? 'শুধু অ্যাডমিন রিস্টার্ট করতে পারে।'
+            : result.message || 'সার্ভারে রিস্টার্ট করা যায়নি।'
         );
         return;
       }
 
-      setItems((prev) => prev.map((r) => ({ ...r, scannedAt: null })));
-      loadPage(1, debouncedQuery, 'refresh');
+      // সার্ভার থেকে পুনরায় সারাংশ যাচাই করে নিশ্চিত হওয়া যে সার্ভারে আসলেই স্ক্যান শূন্য (০) হয়েছে
+      const verifySummary = await refreshServerSummary();
+      if (!mountedRef.current) return;
 
-      Alert.alert('সফল', 'সার্ভারে রিস্টার্ট সম্পন্ন হয়েছে। সবাই এখন আবার সবুজ, সবার কার্ড আবার স্ক্যান করা যাবে।');
+      if (verifySummary.ok && verifySummary.scanned > 0) {
+        Alert.alert(
+          'সার্ভার রিস্টার্ট অসম্পূর্ণ',
+          `সার্ভারে এখনো ${verifySummary.scanned}টি কার্ড স্ক্যান অবস্থায় আছে। সার্ভারে নতুন আপডেট (db.js ও cards.js) ডিপ্লয় করা আছে কি না পরীক্ষা করুন।`
+        );
+        return;
+      }
+
+      // সার্ভার নিশ্চিতভাবে রিসেট হওয়ার পর ফোনের লোকাল স্টোরেজ (smart_cards_data ও persistent_numbers_data) পরিষ্কার করা
+      await clearAllLocalScanStatuses();
+
+      setScanFilter(null);
+      setItems((prev) =>
+        prev.map((r) => ({
+          ...r,
+          scannedAt: null,
+          isScanned: false,
+          scanStatus: 'unscanned',
+        }))
+      );
+
+      await loadPage(1, debouncedQuery, 'refresh', null);
+
+      const archivedRoundNum =
+        result.archivedRound && result.archivedRound.round_number
+          ? result.archivedRound.round_number
+          : null;
+
+      Alert.alert(
+        'সফল',
+        archivedRoundNum
+          ? `দফা #${archivedRoundNum}-এর স্ক্যান তথ্য সার্ভারে সংরক্ষিত হয়েছে এবং সব কার্ড আবার স্বাভাবিক (সবুজ) করা হয়েছে। এখন নতুন দফায় সবাইকে পুনরায় স্ক্যান করা যাবে।`
+          : 'সার্ভারে রিস্টার্ট সম্পন্ন হয়েছে। আগের তথ্য সার্ভারে সংরক্ষিত আছে এবং সবাই এখন আবার সবুজ, সবার কার্ড আবার স্ক্যান করা যাবে।'
+      );
     } catch (err) {
       console.error('Restart error:', err);
-      Alert.alert('ত্রুটি', 'রিস্টার্ট করার সময় একটি সমস্যা হয়েছে।');
+      if (mountedRef.current) {
+        Alert.alert('ত্রুটি', 'রিস্টার্ট করার সময় একটি সমস্যা হয়েছে।');
+      }
     } finally {
       if (mountedRef.current) setRestarting(false);
     }
@@ -877,15 +1032,23 @@ export default function PersonListScreen({ onBack }) {
   const confirmRestart = async () => {
     if (restarting) return;
 
-    const summary = await fetchScanSummary();
-    if (summary.ok && summary.scanned === 0) {
-      Alert.alert('রিস্টার্ট', 'রিস্টার্ট করার মতো কোনো স্ক্যান করা তথ্য নেই।');
+    const summary = await refreshServerSummary();
+    if (!summary.ok) {
+      Alert.alert(
+        'সার্ভার সংযোগ ব্যর্থ',
+        summary.message || 'সার্ভারের সাথে যোগাযোগ না হওয়ায় রিস্টার্ট করা যাচ্ছে না।'
+      );
+      return;
+    }
+
+    if (summary.scanned === 0) {
+      Alert.alert('রিস্টার্ট', 'সার্ভারে রিস্টার্ট করার মতো কোনো স্ক্যান করা তথ্য নেই।');
       return;
     }
 
     Alert.alert(
       'সতর্কতা (১/৩)',
-      'রিস্টার্ট দিলে সবার স্ক্যানের তথ্য মুছে যাবে এবং সবাই আবার সবুজ হয়ে যাবে। আপনি কি এগিয়ে যেতে চান?',
+      `বর্তমান দফা #${summary.currentRound}-এ মোট ${summary.scanned}টি কার্ড স্ক্যান হয়েছে। রিস্টার্ট দিলে এই দফার তথ্য সার্ভারে সংরক্ষিত রেখে সবাই আবার স্বাভাবিক (সবুজ) হয়ে যাবে। আপনি কি এগিয়ে যেতে চান?`,
       [
         { text: 'বাতিল', style: 'cancel' },
         {
@@ -893,7 +1056,7 @@ export default function PersonListScreen({ onBack }) {
           onPress: () =>
             Alert.alert(
               'সতর্কতা (২/৩)',
-              'এই কাজ ফেরানো যাবে না। যাদের কার্ড আগে স্ক্যান হয়েছে, তাদের কার্ড আবার স্ক্যান করা যাবে। আপনি কি নিশ্চিত?',
+              'আগের দফার স্ক্যান রেকর্ড সার্ভারে সংরক্ষিত থাকবে এবং সবার কার্ড নতুন দফায় আবার স্ক্যান করা যাবে। আপনি কি নিশ্চিত?',
               [
                 { text: 'বাতিল', style: 'cancel' },
                 {
@@ -901,7 +1064,7 @@ export default function PersonListScreen({ onBack }) {
                   onPress: () =>
                     Alert.alert(
                       'চূড়ান্ত সতর্কতা (৩/৩)',
-                      'এটিই শেষ ধাপ। "রিস্টার্ট করুন" চাপলে এখনই সবার স্ক্যানের তথ্য মুছে যাবে।',
+                      'এটিই শেষ ধাপ। "রিস্টার্ট করুন" চাপলে এখনই সার্ভারে নতুন দফা শুরু হবে এবং সব কার্ড স্বাভাবিক হয়ে যাবে।',
                       [
                         { text: 'বাতিল', style: 'cancel' },
                         { text: 'রিস্টার্ট করুন', style: 'destructive', onPress: restartAll },
@@ -978,11 +1141,21 @@ export default function PersonListScreen({ onBack }) {
           )}
         </TouchableOpacity>
 
+        {/* পূর্বের দফার সার্ভার রেকর্ড দেখার বাটন */}
+        <TouchableOpacity
+          style={styles.restartBtn}
+          onPress={openRoundsHistory}
+          accessibilityLabel="পূর্বের দফার রেকর্ড দেখুন"
+        >
+          <Text style={styles.historyIcon}>🕒</Text>
+        </TouchableOpacity>
+
         {/* রিস্টার্ট বাটন */}
         <TouchableOpacity
           style={[styles.restartBtn, restarting && { opacity: 0.5 }]}
           onPress={confirmRestart}
           disabled={restarting}
+          accessibilityLabel="নতুন দফা শুরু (রিস্টার্ট)"
         >
           {restarting ? (
             <ActivityIndicator color="#1A365D" />
@@ -992,6 +1165,21 @@ export default function PersonListScreen({ onBack }) {
         </TouchableOpacity>
       </View>
 
+      {/* সার্ভারের লাইভ স্ক্যান অগ্রগতি বার */}
+      <View style={styles.summaryBar}>
+        <Text style={styles.summaryText}>দফা #{scanSummary.currentRound}</Text>
+        <Text style={styles.summaryDivider}>|</Text>
+        <Text style={styles.summaryText}>মোট: {scanSummary.total}</Text>
+        <Text style={styles.summaryDivider}>|</Text>
+        <Text style={[styles.summaryText, { color: '#dc3545' }]}>
+          স্ক্যান: {scanSummary.scanned}
+        </Text>
+        <Text style={styles.summaryDivider}>|</Text>
+        <Text style={[styles.summaryText, { color: '#28a745' }]}>
+          বাকি: {scanSummary.unscanned}
+        </Text>
+      </View>
+
       {/* স্ক্যান ফিল্টার */}
       <View style={styles.filterRow}>
         <TouchableOpacity
@@ -999,7 +1187,7 @@ export default function PersonListScreen({ onBack }) {
           onPress={() => setScanFilter(null)}
         >
           <Text style={[styles.chipText, styles.chipTextAll, scanFilter === null && styles.chipTextActive]}>
-            All
+            All ({scanSummary.total})
           </Text>
         </TouchableOpacity>
 
@@ -1008,7 +1196,7 @@ export default function PersonListScreen({ onBack }) {
           onPress={() => setScanFilter((prev) => (prev === 'scanned' ? null : 'scanned'))}
         >
           <Text style={[styles.chipText, styles.chipTextScanned, scanFilter === 'scanned' && styles.chipTextActive]}>
-            Scanned
+            Scanned ({scanSummary.scanned})
           </Text>
         </TouchableOpacity>
 
@@ -1017,7 +1205,7 @@ export default function PersonListScreen({ onBack }) {
           onPress={() => setScanFilter((prev) => (prev === 'notScanned' ? null : 'notScanned'))}
         >
           <Text style={[styles.chipText, styles.chipTextNotScanned, scanFilter === 'notScanned' && styles.chipTextActive]}>
-            Not Scanned
+            Not Scanned ({scanSummary.unscanned})
           </Text>
         </TouchableOpacity>
 
@@ -1070,7 +1258,10 @@ export default function PersonListScreen({ onBack }) {
       {error ? (
         <View style={styles.errorBox}>
           <Text style={styles.errorText}>{error}</Text>
-          <TouchableOpacity style={styles.retryBtn} onPress={() => loadPage(1, debouncedQuery, 'initial')}>
+          <TouchableOpacity
+            style={styles.retryBtn}
+            onPress={() => loadPage(1, debouncedQuery, 'initial', scanFilter)}
+          >
             <Text style={styles.retryText}>আবার চেষ্টা করুন</Text>
           </TouchableOpacity>
         </View>
@@ -1080,7 +1271,7 @@ export default function PersonListScreen({ onBack }) {
         data={visibleItems}
         keyExtractor={(item, index) => safeText(item.uniqueCode || item.id) || String(index)}
         refreshing={refreshing}
-        onRefresh={() => loadPage(1, debouncedQuery, 'refresh')}
+        onRefresh={() => loadPage(1, debouncedQuery, 'refresh', scanFilter)}
         onEndReached={handleEndReached}
         onEndReachedThreshold={0.4}
         ListEmptyComponent={renderEmpty}
@@ -1181,6 +1372,57 @@ export default function PersonListScreen({ onBack }) {
           );
         }}
       />
+
+      {/* সার্ভারে সংরক্ষিত পূর্বের দফাগুলোর ইতিহাস দেখার মডাল */}
+      <Modal
+        visible={showRoundsModal}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setShowRoundsModal(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>সার্ভারে সংরক্ষিত পূর্বের দফাসমূহ</Text>
+              <TouchableOpacity onPress={() => setShowRoundsModal(false)} style={styles.modalCloseBtn}>
+                <Text style={styles.modalCloseText}>✕</Text>
+              </TouchableOpacity>
+            </View>
+
+            {loadingRounds ? (
+              <ActivityIndicator size="large" color="#1A365D" style={{ marginVertical: 24 }} />
+            ) : roundsHistory.length === 0 ? (
+              <Text style={styles.emptyText}>সার্ভারে এখনো কোনো রিসেট করা দফার রেকর্ড নেই।</Text>
+            ) : (
+              <ScrollView style={{ maxHeight: 420 }}>
+                {roundsHistory.map((rnd) => (
+                  <View key={String(rnd.id || rnd.roundNumber)} style={styles.roundItemBox}>
+                    <Text style={styles.roundItemTitle}>
+                      দফা #{rnd.roundNumber} — রিসেট: {formatDateTime(rnd.resetAt)}
+                    </Text>
+                    <Text style={styles.roundItemSub}>
+                      মোট কার্ড: {rnd.totalCards} | স্ক্যান হয়েছিল: {rnd.scannedCount} | বাকি ছিল:{' '}
+                      {rnd.unscannedCount}
+                    </Text>
+                    {Array.isArray(rnd.scannedItems) && rnd.scannedItems.length > 0 ? (
+                      <View style={styles.roundPersonList}>
+                        {rnd.scannedItems.map((p, idx) => (
+                          <Text
+                            key={String(p.uniqueCode || p.nid || idx)}
+                            style={styles.roundPersonLine}
+                          >
+                            {idx + 1}. {p.name} (NID: {p.nid}) — {formatDateTime(p.scannedAt)}
+                          </Text>
+                        ))}
+                      </View>
+                    ) : null}
+                  </View>
+                ))}
+              </ScrollView>
+            )}
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -1188,15 +1430,30 @@ export default function PersonListScreen({ onBack }) {
 const styles = StyleSheet.create({
   container: { flex: 1, padding: 20, backgroundColor: '#f8f9fa', paddingTop: 15 },
   title: { fontSize: 9, fontWeight: 'normal', marginBottom: 6, textAlign: 'center', color: '#9aa0a6' },
-  searchRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 8 },
+  searchRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 6 },
   input: { flex: 1, height: 34, borderWidth: 1, borderColor: '#ced4da', borderRadius: 6, paddingVertical: 0, paddingHorizontal: 10, backgroundColor: '#fff', fontSize: 13 },
-  actionIconBtn: { width: 34, height: 34, marginLeft: 6, borderRadius: 6, justifyContent: 'center', alignItems: 'center' },
+  actionIconBtn: { width: 34, height: 34, marginLeft: 5, borderRadius: 6, justifyContent: 'center', alignItems: 'center' },
   downloadBtn: { backgroundColor: '#1A365D' },
   importBtn: { backgroundColor: '#0d6efd' },
   actionBtnText: { color: '#fff', fontSize: 17, fontWeight: 'bold', lineHeight: 20 },
-  restartBtn: { width: 34, height: 34, marginLeft: 6, borderRadius: 6, borderWidth: 1, borderColor: '#ced4da', backgroundColor: '#fff', justifyContent: 'center', alignItems: 'center' },
+  restartBtn: { width: 34, height: 34, marginLeft: 5, borderRadius: 6, borderWidth: 1, borderColor: '#ced4da', backgroundColor: '#fff', justifyContent: 'center', alignItems: 'center' },
+  historyIcon: { fontSize: 15 },
+  summaryBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#fff',
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    borderRadius: 6,
+    paddingVertical: 5,
+    paddingHorizontal: 8,
+    marginBottom: 8,
+  },
+  summaryText: { fontSize: 11, fontWeight: 'bold', color: '#1A365D' },
+  summaryDivider: { marginHorizontal: 6, color: '#cbd5e1', fontSize: 11 },
   filterRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 8 },
-  chip: { paddingVertical: 5, paddingHorizontal: 14, borderRadius: 16, borderWidth: 1.5, marginRight: 8, backgroundColor: '#fff' },
+  chip: { paddingVertical: 5, paddingHorizontal: 10, borderRadius: 16, borderWidth: 1.5, marginRight: 6, backgroundColor: '#fff' },
   chipAll: { borderColor: '#1A365D' },
   chipAllActive: { backgroundColor: '#1A365D' },
   chipTextAll: { color: '#1A365D' },
@@ -1204,11 +1461,11 @@ const styles = StyleSheet.create({
   chipNotScanned: { borderColor: '#28a745' },
   chipScannedActive: { backgroundColor: '#dc3545' },
   chipNotScannedActive: { backgroundColor: '#28a745' },
-  chipText: { fontSize: 12, fontWeight: 'bold' },
+  chipText: { fontSize: 11, fontWeight: 'bold' },
   chipTextScanned: { color: '#dc3545' },
   chipTextNotScanned: { color: '#28a745' },
   chipTextActive: { color: '#fff' },
-  moreToggle: { marginLeft: 'auto', width: 34, height: 28, justifyContent: 'center', alignItems: 'center' },
+  moreToggle: { marginLeft: 'auto', width: 30, height: 28, justifyContent: 'center', alignItems: 'center' },
   chevron: { width: 10, height: 10, borderRightWidth: 2, borderBottomWidth: 2, borderColor: '#1A365D' },
   chevronUp: { transform: [{ rotate: '-135deg' }], marginTop: 4 },
   chevronDown: { transform: [{ rotate: '45deg' }], marginBottom: 4 },
@@ -1249,4 +1506,45 @@ const styles = StyleSheet.create({
   errorText: { color: '#a71d2a', fontSize: 14, textAlign: 'center' },
   retryBtn: { alignSelf: 'center', marginTop: 8, paddingVertical: 6, paddingHorizontal: 16, backgroundColor: '#dc3545', borderRadius: 6 },
   retryText: { color: '#fff', fontWeight: 'bold', fontSize: 13 },
+  modalOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.5)',
+    justifyContent: 'center',
+    padding: 18,
+  },
+  modalCard: {
+    backgroundColor: '#fff',
+    borderRadius: 12,
+    padding: 16,
+    maxHeight: '82%',
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#e2e8f0',
+    paddingBottom: 8,
+  },
+  modalTitle: { fontSize: 15, fontWeight: 'bold', color: '#1A365D' },
+  modalCloseBtn: { paddingHorizontal: 8, paddingVertical: 2 },
+  modalCloseText: { fontSize: 18, fontWeight: 'bold', color: '#dc3545' },
+  roundItemBox: {
+    backgroundColor: '#f8fafc',
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+    borderRadius: 8,
+    padding: 10,
+    marginBottom: 8,
+  },
+  roundItemTitle: { fontSize: 13, fontWeight: 'bold', color: '#1A365D' },
+  roundItemSub: { fontSize: 12, color: '#475569', marginTop: 3 },
+  roundPersonList: {
+    marginTop: 6,
+    paddingTop: 6,
+    borderTopWidth: 1,
+    borderTopColor: '#e2e8f0',
+  },
+  roundPersonLine: { fontSize: 11, color: '#334155', marginBottom: 2 },
 });
