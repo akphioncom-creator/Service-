@@ -32,29 +32,15 @@ export const API = {
   faceSearch: () => apiUrl('/api/cards/face-search'),
   faceBind: () => apiUrl('/api/cards/face-bind'),
 
-  // অনুদানের কার্ড স্ক্যান
+  // অনুদানের কার্ড স্ক্যান ও দফা ব্যবস্থাপনা
   cardScan: (code) => apiUrl(`/api/cards/${code}/scan`),               // POST: স্ক্যান (একবারই চলবে)
-  scansSummary: () => apiUrl('/api/cards/scans/summary'),              // GET: মোট ও স্ক্যান হওয়া কার্ডের সংখ্যা
-  scansReset: () => apiUrl('/api/cards/scans/reset'),                  // POST: নতুন দফা শুরু, সব কার্ড আবার স্ক্যানযোগ্য (admin)
+  scansSummary: () => apiUrl('/api/cards/scans/summary'),              // GET: মোট, স্ক্যান হয়েছে ও স্ক্যান হয়নি সংখ্যা
+  scansLists: () => apiUrl('/api/cards/scans/lists'),                  // GET: স্ক্যান হওয়া ও না হওয়া কার্ডের আলাদা তালিকা
+  scansRounds: () => apiUrl('/api/cards/scans/rounds'),                // GET: রিসেটের পর সংরক্ষিত আগের দফার তথ্য
+  scansReset: () => apiUrl('/api/cards/scans/reset'),                  // POST: আগের তথ্য সংরক্ষণ করে সব কার্ড স্বাভাবিক করা
 
   // কিউআর যাচাই (লগইন লাগে না)
   verify: (code) => apiUrl(`/api/verify/${code}`),
 };
 
 export default API;
-
-/*
-  ব্যবহারের নিয়ম (অন্য ফাইলে):
-
-  import API from './apiConfig';
-
-  // কার্ডের ইতিহাস দেখা (টোকেন serverApi.js নিজে সামলায়, সরাসরি fetch না করে সেখানকার ফাংশন ব্যবহার করুন)
-
-  // কার্ডের ইতিহাস দেখা
-  const history = await fetch(API.cardHistory(code), {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-
-  // শুধু ঠিকানা লাগলে (যেমন Image এ)
-  import { BASE_URL } from './apiConfig';
-*/
