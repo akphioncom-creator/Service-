@@ -1,5 +1,19 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { StyleSheet, Text, View, TouchableOpacity, SafeAreaView, StatusBar, NativeModules, Image, BackHandler, Alert, ActivityIndicator, Modal, TextInput } from 'react-native';
+import {
+  StyleSheet,
+  Text,
+  View,
+  TouchableOpacity,
+  SafeAreaView,
+  StatusBar,
+  NativeModules,
+  Image,
+  BackHandler,
+  Alert,
+  ActivityIndicator,
+  Modal,
+  TextInput,
+} from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as LocalAuthentication from 'expo-local-authentication';
 
@@ -15,34 +29,57 @@ import EmailChangeScreen from './home/emailchange';
 import SettingScreen from './home/setting';
 import PasswordChangeScreen from './home/passwordchange';
 import LockOptionScreen from './home/lockoption';
-import CardScreen from './home/card'; 
+import CardScreen from './home/card';
 import LoginScreen from './home/loginscreen';
-import { hasSavedToken, clearToken, setAuthExpiredHandler, verifyCurrentPasswordOnServer } from './home/serverApi';
+import {
+  clearToken,
+  setAuthExpiredHandler,
+  verifyCurrentPasswordOnServer,
+} from './home/serverApi';
 
 // ব্যাক চাপলে কোন স্ক্রিনে ফিরবে: পাসওয়ার্ড চেঞ্জ ও লক অপশন থেকে সেটিং-এ, বাকি সব জায়গা থেকে হোমে
-const getBackTarget = (screen) => (screen === 'passwordchange' || screen === 'lockoption' ? 'setting' : 'home');
+const getBackTarget = (screen) =>
+  screen === 'passwordchange' || screen === 'lockoption' ? 'setting' : 'home';
 
 // হোমের যে পাঁচটি অপশনের লক আলাদা আলাদা ঠিক করা যায় (lockoption.js এর LOCK_ITEMS এর সাথে মিল)
 const GATED_SCREENS = ['qrscanner', 'addnew', 'personlist', 'creatingcard', 'setting'];
 
-// লকের শুরুর মান (প্রথমবার বা ফোনে কিছু সংরক্ষিত না থাকলে): আগের আচরণই বজায়: কিউআর স্ক্যানারে ফিঙ্গারপ্রিন্ট নেই, বাকিতে আছে; কোথাও পাসওয়ার্ড নেই
+// লকের শুরুর মান (প্রথমবার বা ফোনে কিছু সংরক্ষিত না থাকলে): কিউআর স্ক্যানারে ফিঙ্গারপ্রিন্ট নেই, বাকিতে আছে; কোথাও পাসওয়ার্ড নেই
 const DEFAULT_LOCK_SETTINGS = {
-  fingerprint: { qrscanner: false, addnew: true, personlist: true, creatingcard: true, setting: true },
-  password: { qrscanner: false, addnew: false, personlist: false, creatingcard: false, setting: false },
+  fingerprint: {
+    qrscanner: false,
+    addnew: true,
+    personlist: true,
+    creatingcard: true,
+    setting: true,
+  },
+  password: {
+    qrscanner: false,
+    addnew: false,
+    personlist: false,
+    creatingcard: false,
+    setting: false,
+  },
 };
 const LOCK_STORAGE_KEY = 'app_lock_settings';
 
 // ফোনে সংরক্ষিত লক সেটিংকে শুরুর মানের সাথে মিলিয়ে নেওয়া (কোনো কী বাদ পড়লে শুরুর মান বসে)
 const mergeLockSettings = (saved) => ({
-  fingerprint: { ...DEFAULT_LOCK_SETTINGS.fingerprint, ...((saved && saved.fingerprint) || {}) },
-  password: { ...DEFAULT_LOCK_SETTINGS.password, ...((saved && saved.password) || {}) },
+  fingerprint: {
+    ...DEFAULT_LOCK_SETTINGS.fingerprint,
+    ...((saved && saved.fingerprint) || {}),
+  },
+  password: {
+    ...DEFAULT_LOCK_SETTINGS.password,
+    ...((saved && saved.password) || {}),
+  },
 });
 
 export default function App() {
   const [currentScreen, setCurrentScreen] = useState('home');
-  const [selectedCardData, setSelectedCardData] = useState(null); 
+  const [selectedCardData, setSelectedCardData] = useState(null);
   const [insets, setInsets] = useState({ top: 0, bottom: 0, left: 0, right: 0 });
-  // লগইনের অবস্থা: 'checking' (দেখা হচ্ছে) | 'loggedOut' | 'loggedIn'
+  // লগইনের অবস্থা: 'checking' (সেশন রিসেট হচ্ছে) | 'loggedOut' | 'loggedIn'
   const [authState, setAuthState] = useState('checking');
 
   // কোন অপশনে ফিঙ্গারপ্রিন্ট ও কোনটিতে পাসওয়ার্ড লাগবে (এই ফোনে সংরক্ষিত থাকে)
@@ -58,14 +95,22 @@ export default function App() {
   // বের হওয়ার কনফার্মেশন বক্স একসাথে একাধিকবার খোলা ঠেকানোর জন্য
   const exitDialogOpenRef = useRef(false);
 
-  // অ্যাপ খোলার সময় আগে লগইন করা ছিল কিনা দেখা (সার্ভারের টোকেন ফোনে জমা আছে কিনা)
+  // অ্যাপ কেটে দিয়ে যতবারই নতুন করে খোলা হবে, প্রতিবারই আগের সেশন টোকেন মুছে লগইন স্ক্রিন দেখাবে
   useEffect(() => {
     let isActive = true;
-    const checkLogin = async () => {
-      const loggedIn = await hasSavedToken();
-      if (isActive) setAuthState(loggedIn ? 'loggedIn' : 'loggedOut');
+    const enforceFreshLogin = async () => {
+      try {
+        await clearToken();
+      } catch (_) {
+        // টোকেন না থাকলে বা মোছার সময় ত্রুটি হলেও লগআউট অবস্থায় থাকবে
+      }
+      if (isActive) {
+        setSelectedCardData(null);
+        setCurrentScreen('home');
+        setAuthState('loggedOut');
+      }
     };
-    checkLogin();
+    enforceFreshLogin();
     return () => {
       isActive = false;
     };
@@ -144,13 +189,17 @@ export default function App() {
       setSelectedCardData(null);
       setCurrentScreen('home');
       setAuthState('loggedOut');
-      Alert.alert('আবার লগইন করুন', 'আপনার লগইনের মেয়াদ শেষ হয়ে গেছে। পাসওয়ার্ড দিয়ে আবার ঢুকুন।');
+      Alert.alert(
+        'আবার লগইন করুন',
+        'আপনার লগইনের মেয়াদ শেষ হয়ে গেছে। পাসওয়ার্ড দিয়ে আবার ঢুকুন।'
+      );
     });
     return () => setAuthExpiredHandler(null);
   }, []);
 
   // সার্ভার সঠিক পাসওয়ার্ড মেনে নিলে (টোকেন ইতিমধ্যে জমা হয়েছে) অ্যাপের ভেতরে ঢোকা
   const handleLoginSuccess = () => {
+    setCurrentScreen('home');
     setAuthState('loggedIn');
   };
 
@@ -218,16 +267,16 @@ export default function App() {
   }, []);
 
   // সিস্টেমের (ফোনের) ব্যাক বাটন নিয়ন্ত্রণ:
-  // - অন্য কোনো স্ক্রিনে থাকলে => মেইন হোমে ফিরে আসবে (পাসওয়ার্ড চেঞ্জ থেকে আগে সেটিং-এ)
-  // - মেইন হোমে (বা লগইন স্ক্রিনে) থাকলে => বের হওয়ার জন্য কনফার্মেশন নোটিফিকেশন দেখাবে
+  // - লগইন থাকা অবস্থায় অন্য কোনো স্ক্রিনে থাকলে => মেইন হোমে ফিরে আসবে
+  // - মেইন হোমে বা লগইন স্ক্রিনে থাকলে => বের হওয়ার জন্য কনফার্মেশন দেখাবে ও বের হলে টোকেন মুছে লক করে দেবে
   useEffect(() => {
     const onHardwareBackPress = () => {
-      if (currentScreen !== 'home') {
+      if (authState === 'loggedIn' && currentScreen !== 'home') {
         setCurrentScreen(getBackTarget(currentScreen));
         return true; // ডিফল্ট ব্যাক (অ্যাপ বন্ধ হওয়া) ঠেকানো হলো
       }
 
-      // মেইন হোমে আছি: বের হওয়ার আগে কনফার্ম করা
+      // মেইন হোম বা লগইন স্ক্রিনে আছি: বের হওয়ার আগে কনফার্ম করা
       if (!exitDialogOpenRef.current) {
         exitDialogOpenRef.current = true;
 
@@ -244,8 +293,14 @@ export default function App() {
             },
             {
               text: 'ওকে',
-              onPress: () => {
+              onPress: async () => {
                 exitDialogOpenRef.current = false;
+                try {
+                  await clearToken();
+                } catch (_) {}
+                setSelectedCardData(null);
+                setCurrentScreen('home');
+                setAuthState('loggedOut');
                 BackHandler.exitApp();
               },
             },
@@ -263,15 +318,24 @@ export default function App() {
       return true; // সরাসরি অ্যাপ বন্ধ হওয়া ঠেকানো হলো
     };
 
-    const subscription = BackHandler.addEventListener('hardwareBackPress', onHardwareBackPress);
+    const subscription = BackHandler.addEventListener(
+      'hardwareBackPress',
+      onHardwareBackPress
+    );
 
     return () => {
       subscription.remove();
     };
-  }, [currentScreen]);
+  }, [authState, currentScreen]);
 
   // স্ক্রিন পরিবর্তনের সময় সিকিউরিটি লক চেক করার ফাংশন
   const handleScreenChange = (targetScreen) => {
+    // লগইন করা না থাকলে কোনো স্ক্রিনে ঢুকতে দেওয়া হবে না
+    if (authState !== 'loggedIn') {
+      setAuthState('loggedOut');
+      return;
+    }
+
     // 'home' ও 'cardview' (নতুন ব্যক্তি যুক্ত করার পর কার্ড দেখা) এ সবসময় সরাসরি যাওয়া যায়
     if (targetScreen === 'home' || targetScreen === 'cardview') {
       setCurrentScreen(targetScreen);
@@ -302,16 +366,21 @@ export default function App() {
         return <QRScannerScreen onBack={() => handleScreenChange('home')} />;
       case 'addnew':
         return (
-          <AddNewScreen 
-            onBack={() => handleScreenChange('home')} 
+          <AddNewScreen
+            onBack={() => handleScreenChange('home')}
             onNext={(cardData) => {
               setSelectedCardData(cardData);
-              handleScreenChange('cardview'); 
-            }} 
+              handleScreenChange('cardview');
+            }}
           />
         );
       case 'cardview':
-        return <CardScreen cardData={selectedCardData} onBack={() => handleScreenChange('home')} />;
+        return (
+          <CardScreen
+            cardData={selectedCardData}
+            onBack={() => handleScreenChange('home')}
+          />
+        );
       case 'personlist':
         return <PersonListScreen onBack={() => handleScreenChange('home')} />;
       case 'creatingcard':
@@ -325,7 +394,9 @@ export default function App() {
             onBack={() => handleScreenChange('home')}
             onOpenPasswordChange={() => setCurrentScreen('passwordchange')}
             // লক অপশন বদলানোর পাতায় ঢুকতে সবসময় পাসওয়ার্ড লাগে, নইলে সেটিং-এর ফিঙ্গারপ্রিন্ট বন্ধ করে যে কেউ সব লক খুলে ফেলতে পারত
-            onOpenLockOption={() => requirePassword(() => setCurrentScreen('lockoption'))}
+            onOpenLockOption={() =>
+              requirePassword(() => setCurrentScreen('lockoption'))
+            }
             // লগআউট এখন সেটিং পাতা থেকে হয় (নিশ্চিত করে টোকেন মুছে লগইন স্ক্রিনে ফেরার কাজ handleLogout-ই করে)
             onLogout={handleLogout}
           />
@@ -344,42 +415,59 @@ export default function App() {
         return (
           <View style={styles.dashboardGrid}>
             {/* অপশন ১: QR code scanner (কোনো লক ছাড়াই সরাসরি প্রবেশ করবে) */}
-            <TouchableOpacity 
-              style={[styles.dashboardCard, styles.lightCard]} 
+            <TouchableOpacity
+              style={[styles.dashboardCard, styles.lightCard]}
               onPress={() => handleScreenChange('qrscanner')}
             >
-              <Image source={{ uri: 'ic_camera' }} style={[styles.cardIconImage, { tintColor: '#1A365D' }]} />
-              <Text style={[styles.cardTitle, styles.lightText]}>QR code scanner</Text>
+              <Image
+                source={{ uri: 'ic_camera' }}
+                style={[styles.cardIconImage, { tintColor: '#1A365D' }]}
+              />
+              <Text style={[styles.cardTitle, styles.lightText]}>
+                QR code scanner
+              </Text>
               <Text style={styles.cardDesc}>স্ক্যান করে দ্রুত তথ্য নিশ্চিত করুন</Text>
             </TouchableOpacity>
 
             {/* অপশন ২: add new person */}
-            <TouchableOpacity 
-              style={[styles.dashboardCard, styles.lightCard]} 
+            <TouchableOpacity
+              style={[styles.dashboardCard, styles.lightCard]}
               onPress={() => handleScreenChange('addnew')}
             >
-              <Image source={{ uri: 'account_ic' }} style={[styles.cardIconImage, { tintColor: '#1A365D' }]} />
-              <Text style={[styles.cardTitle, styles.lightText]}>add new person</Text>
+              <Image
+                source={{ uri: 'account_ic' }}
+                style={[styles.cardIconImage, { tintColor: '#1A365D' }]}
+              />
+              <Text style={[styles.cardTitle, styles.lightText]}>
+                add new person
+              </Text>
               <Text style={styles.cardDesc}>নতুন ব্যক্তি বা ডেটা যুক্ত করুন</Text>
             </TouchableOpacity>
 
             {/* অপশন ৩: all person list */}
-            <TouchableOpacity 
-              style={[styles.dashboardCard, styles.lightCard]} 
+            <TouchableOpacity
+              style={[styles.dashboardCard, styles.lightCard]}
               onPress={() => handleScreenChange('personlist')}
             >
               <Text style={styles.cardIcon}>📋</Text>
-              <Text style={[styles.cardTitle, styles.lightText]}>all person list</Text>
+              <Text style={[styles.cardTitle, styles.lightText]}>
+                all person list
+              </Text>
               <Text style={styles.cardDesc}>সকল ব্যক্তির তালিকা ও সার্চ করুন</Text>
             </TouchableOpacity>
 
             {/* অপশন ৪: creating all card */}
-            <TouchableOpacity 
-              style={[styles.dashboardCard, styles.lightCard]} 
+            <TouchableOpacity
+              style={[styles.dashboardCard, styles.lightCard]}
               onPress={() => handleScreenChange('creatingcard')}
             >
-              <Image source={{ uri: 'downloadicon' }} style={[styles.cardIconImage, { tintColor: '#1A365D' }]} />
-              <Text style={[styles.cardTitle, styles.lightText]}>creating all card</Text>
+              <Image
+                source={{ uri: 'downloadicon' }}
+                style={[styles.cardIconImage, { tintColor: '#1A365D' }]}
+              />
+              <Text style={[styles.cardTitle, styles.lightText]}>
+                creating all card
+              </Text>
               <Text style={styles.cardDesc}>সবগুলোর জন্য কার্ড তৈরি করুন</Text>
             </TouchableOpacity>
 
@@ -388,7 +476,10 @@ export default function App() {
               style={[styles.dashboardCard, styles.lightCard]}
               onPress={() => handleScreenChange('setting')}
             >
-              <Image source={{ uri: 'ic_settings' }} style={[styles.cardIconImage, { tintColor: '#1A365D' }]} />
+              <Image
+                source={{ uri: 'ic_settings' }}
+                style={[styles.cardIconImage, { tintColor: '#1A365D' }]}
+              />
               <Text style={[styles.cardTitle, styles.lightText]}>setting</Text>
               <Text style={styles.cardDesc}>পাসওয়ার্ড ও অন্যান্য সেটিং</Text>
             </TouchableOpacity>
@@ -397,7 +488,7 @@ export default function App() {
     }
   };
 
-  // লগইন অবস্থা দেখা চলছে: সাদা পর্দায় ছোট চাকা (যাতে এক ঝলক লগইন স্ক্রিন বা হোম না দেখায়)
+  // লগইন অবস্থা দেখা চলছে: সাদা পর্দায় ছোট চাকা (যাতে এক ঝলক হোম স্ক্রিন না দেখায়)
   if (authState === 'checking') {
     return (
       <SafeAreaView style={[styles.container, styles.lightContainer, styles.centered]}>
@@ -407,21 +498,23 @@ export default function App() {
     );
   }
 
-  // লগইন করা না থাকলে শুধু লগইন স্ক্রিন দেখাবে
-  if (authState === 'loggedOut') {
+  // লগইন করা না থাকলে শুধু লগইন স্ক্রিন দেখাবে, পাসওয়ার্ড ছাড়া ভেতরে ঢোকা যাবে না
+  if (authState !== 'loggedIn') {
     return (
-      <SafeAreaView style={[
-        styles.container,
-        styles.lightContainer,
-        { paddingTop: insets.top, paddingBottom: insets.bottom }
-      ]}>
+      <SafeAreaView
+        style={[
+          styles.container,
+          styles.lightContainer,
+          { paddingTop: insets.top, paddingBottom: insets.bottom },
+        ]}
+      >
         <StatusBar barStyle="dark-content" />
         <View style={{ flex: 1 }}>
           <LoginScreen onLoginSuccess={handleLoginSuccess} />
         </View>
         <View style={styles.footer}>
           <Text style={[styles.footerText, styles.lightSubText]}>
-            &copy; Made by Akphion 
+            &copy; Made by Akphion
           </Text>
         </View>
       </SafeAreaView>
@@ -429,27 +522,33 @@ export default function App() {
   }
 
   return (
-    <SafeAreaView style={[
-      styles.container, 
-      styles.lightContainer,
-      { paddingTop: insets.top, paddingBottom: insets.bottom }
-    ]}>
+    <SafeAreaView
+      style={[
+        styles.container,
+        styles.lightContainer,
+        { paddingTop: insets.top, paddingBottom: insets.bottom },
+      ]}
+    >
       <StatusBar barStyle="dark-content" />
 
       {/* উপরে এক লাইন লেখা: Smart Service এবং ব্যাক বাটন */}
       <View style={[styles.upServersBar, styles.lightBar]}>
-        <TouchableOpacity onPress={() => setCurrentScreen(getBackTarget(currentScreen))} style={{ flexDirection: 'row', alignItems: 'center' }}>
+        <TouchableOpacity
+          onPress={() => setCurrentScreen(getBackTarget(currentScreen))}
+          style={{ flexDirection: 'row', alignItems: 'center' }}
+        >
           {currentScreen !== 'home' && (
-            <Image source={{ uri: 'back_icon' }} style={[styles.headerBackIcon, { tintColor: '#1A365D' }]} />
+            <Image
+              source={{ uri: 'back_icon' }}
+              style={[styles.headerBackIcon, { tintColor: '#1A365D' }]}
+            />
           )}
           <Text style={[styles.barTitle, styles.lightText]}>Smart Service</Text>
         </TouchableOpacity>
       </View>
 
       {/* ডায়নামিক স্ক্রিন রেন্ডারিং */}
-      <View style={{ flex: 1 }}>
-        {renderScreen()}
-      </View>
+      <View style={{ flex: 1 }}>{renderScreen()}</View>
 
       {/* ফুটার */}
       <View style={styles.footer}>
@@ -498,11 +597,19 @@ export default function App() {
                 <Text style={styles.promptBtnText}>বাতিল</Text>
               </TouchableOpacity>
               <TouchableOpacity
-                style={[styles.promptBtn, styles.promptOkBtn, (promptBusy || !promptPassword) && { opacity: 0.5 }]}
+                style={[
+                  styles.promptBtn,
+                  styles.promptOkBtn,
+                  (promptBusy || !promptPassword) && { opacity: 0.5 },
+                ]}
                 onPress={submitPasswordPrompt}
                 disabled={promptBusy || !promptPassword}
               >
-                {promptBusy ? <ActivityIndicator color="#fff" /> : <Text style={styles.promptBtnText}>ঠিক আছে</Text>}
+                {promptBusy ? (
+                  <ActivityIndicator color="#fff" />
+                ) : (
+                  <Text style={styles.promptBtnText}>ঠিক আছে</Text>
+                )}
               </TouchableOpacity>
             </View>
           </View>
@@ -553,7 +660,7 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     alignContent: 'space-between',
   },
-  // পাঁচটি অপশন: দুই কলাম, তিন সারি (আগে চারটি বড় ঘর ছিল, এখন ছোট)
+  // পাঁচটি অপশন: দুই কলাম, তিন সারি
   dashboardCard: {
     width: '48%',
     height: '31.5%',
@@ -608,7 +715,6 @@ const styles = StyleSheet.create({
   },
 
   /* পাসওয়ার্ড চাওয়ার বক্স */
-  // বক্স পর্দার ওপরের দিকে বসে (মাঝখানে নয়), যাতে কিবোর্ড উঠলেও নিচের বাটন দুটি ঢাকা না পড়ে
   promptOverlay: {
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.5)',
@@ -636,9 +742,25 @@ const styles = StyleSheet.create({
     color: '#000',
   },
   promptInputError: { borderColor: '#dc3545', borderWidth: 2 },
-  promptError: { fontSize: 12, color: '#dc3545', fontWeight: 'bold', marginTop: 6 },
-  promptButtons: { flexDirection: 'row', justifyContent: 'flex-end', marginTop: 18 },
-  promptBtn: { paddingVertical: 10, paddingHorizontal: 20, borderRadius: 8, marginLeft: 10, minWidth: 90, alignItems: 'center' },
+  promptError: {
+    fontSize: 12,
+    color: '#dc3545',
+    fontWeight: 'bold',
+    marginTop: 6,
+  },
+  promptButtons: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    marginTop: 18,
+  },
+  promptBtn: {
+    paddingVertical: 10,
+    paddingHorizontal: 20,
+    borderRadius: 8,
+    marginLeft: 10,
+    minWidth: 90,
+    alignItems: 'center',
+  },
   promptCancelBtn: { backgroundColor: '#6c757d' },
   promptOkBtn: { backgroundColor: '#28a745' },
   promptBtnText: { color: '#fff', fontSize: 15, fontWeight: 'bold' },
